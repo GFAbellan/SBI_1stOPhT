@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sbi1opht"
+version = "0.1.0"
+description = "Pure-Python sequential-NPE pipeline for LISA SGWB reconstruction from 1st-order phase transition templates"
+requires-python = ">=3.11"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+sbi1opht = ["py.typed"]

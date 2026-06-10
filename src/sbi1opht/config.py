@@ -1,0 +1,257 @@
+"""YAML config loading -> validated, immutable `Config` (req #10).
+
+One YAML file (`config/default_config.yaml`, or any user copy of it) drives
+every script: fiducial parameters, priors, frequency-grid choice, simulator/
+storage/training/progress/plotting settings. `load_config(path)` parses it
+into a tree of small `@dataclass` containers mirroring the YAML structure
+1:1 -- every script and module reads the *same* validated `Config`, so e.g.
+`run_sequential_sbi.py` and `run_mcmc.py` can never silently disagree about
+the fiducials or the frequency grid.
+
+Validation performed here (fail fast at load time, not mid-run):
+- `template.name` must be a registered `SignalTemplate` (see `templates`).
+- `priors` must have exactly the keys `template.param_names + ["P", "A"]`,
+  in that order (this is `prior.prior_param_names(template)` -- the
+  authoritative parameter order used everywhere downstream).
+- `training.num_simulations_per_round` is resolved here to a `list[int]` of
+  length `training.num_rounds` (a scalar is repeated; a list is length-
+  checked) -- `sequential_npe.run_sequential_snpe` assumes this is already
+  done (see its docstring).
+
+Also computes `Config.simulation_hash` -- an opaque fingerprint of every
+config section that determines what `simulator(theta)` produces (template,
+priors, frequency grid, foregrounds), used by `io_utils.check_manifest_compatible`
+to guard against silently reusing simulation batches drawn under a different
+physics setup.
+"""
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+import yaml
+
+from .templates import TEMPLATE_REGISTRY, get_template
+
+
+@dataclass(frozen=True)
+class TemplateConfig:
+    name: str
+
+
+@dataclass(frozen=True)
+class FrequencyGridConfig:
+    mode: str
+    precomputed_file: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class MockObservationConfig:
+    seed: int
+
+
+@dataclass(frozen=True)
+class SimulatorConfig:
+    device: str
+    simulation_batch_size: int
+
+
+@dataclass(frozen=True)
+class StorageConfig:
+    batch_size: int
+    compression: str
+
+
+@dataclass(frozen=True)
+class DensityEstimatorConfig:
+    model_type: str
+    hidden_features: int
+    num_transforms: int
+
+
+@dataclass(frozen=True)
+class EmbeddingNetConfig:
+    type: str
+    use_average_std: bool = False
+    output_dim: int = 64
+
+
+@dataclass(frozen=True)
+class TrainingConfig:
+    num_rounds: int
+    num_simulations_per_round: list[int]
+    learning_rate: float
+    validation_fraction: float
+    max_num_epochs: int
+    training_batch_size: int
+    show_train_summary: bool
+    density_estimator: DensityEstimatorConfig
+    embedding_net: EmbeddingNetConfig
+
+
+@dataclass(frozen=True)
+class ProgressConfig:
+    show_simulation_progress: bool
+    show_training_progress: bool
+
+
+@dataclass(frozen=True)
+class ReconstructedSignalConfig:
+    n_theta_draws: int
+    central_statistic: str
+    credible_intervals: list[float]
+
+
+@dataclass(frozen=True)
+class PlottingConfig:
+    pls_file: str
+    corner_backend: str
+    n_posterior_samples: int
+    reconstructed_signal: ReconstructedSignalConfig
+
+
+@dataclass(frozen=True)
+class Config:
+    run_name: str
+    template: TemplateConfig
+    foregrounds: list
+    frequency_grid: FrequencyGridConfig
+    fiducials: dict
+    mock_observation: MockObservationConfig
+    priors: dict
+    simulator: SimulatorConfig
+    storage: StorageConfig
+    training: TrainingConfig
+    progress: ProgressConfig
+    plotting: PlottingConfig
+    simulation_hash: str
+    source_path: Optional[Path] = None
+
+
+def load_config(path) -> Config:
+    """Load and validate a `Config` from a YAML file at `path`."""
+    path = Path(path)
+    with open(path) as fh:
+        raw = yaml.safe_load(fh)
+    return _build_config(raw, source_path=path)
+
+
+def _build_config(raw: dict, *, source_path: Optional[Path] = None) -> Config:
+    template_name = raw["template"]["name"]
+    if template_name not in TEMPLATE_REGISTRY:
+        available = ", ".join(sorted(TEMPLATE_REGISTRY)) or "(none registered -- is `sbi1opht.templates` imported?)"
+        raise ValueError(f"Unknown template.name {template_name!r}; available: {available}")
+    template = get_template(template_name)
+
+    expected_prior_names = [*template.param_names, "P", "A"]
+    actual_prior_names = list(raw["priors"])
+    if actual_prior_names != expected_prior_names:
+        raise ValueError(
+            "config.priors must have exactly the keys "
+            f"{expected_prior_names} (template signal parameters + ['P', 'A']), "
+            f"in that order; got {actual_prior_names}"
+        )
+
+    training_raw = raw["training"]
+    num_rounds = int(training_raw["num_rounds"])
+    num_simulations_per_round = _resolve_num_simulations_per_round(
+        training_raw["num_simulations_per_round"], num_rounds
+    )
+
+    foregrounds = list(raw.get("foregrounds", []))
+    simulation_hash = _compute_simulation_hash(
+        template_name=template_name,
+        priors=raw["priors"],
+        frequency_grid=raw["frequency_grid"],
+        foregrounds=foregrounds,
+    )
+
+    return Config(
+        run_name=str(raw["run_name"]),
+        template=TemplateConfig(name=template_name),
+        foregrounds=foregrounds,
+        frequency_grid=FrequencyGridConfig(**raw["frequency_grid"]),
+        fiducials={name: float(value) for name, value in raw["fiducials"].items()},
+        mock_observation=MockObservationConfig(seed=int(raw["mock_observation"]["seed"])),
+        priors=dict(raw["priors"]),
+        simulator=SimulatorConfig(**raw["simulator"]),
+        storage=StorageConfig(**raw["storage"]),
+        training=TrainingConfig(
+            num_rounds=num_rounds,
+            num_simulations_per_round=num_simulations_per_round,
+            learning_rate=float(training_raw["learning_rate"]),
+            validation_fraction=float(training_raw["validation_fraction"]),
+            max_num_epochs=int(training_raw["max_num_epochs"]),
+            training_batch_size=int(training_raw["training_batch_size"]),
+            show_train_summary=bool(training_raw["show_train_summary"]),
+            density_estimator=DensityEstimatorConfig(**training_raw["density_estimator"]),
+            embedding_net=EmbeddingNetConfig(**training_raw["embedding_net"]),
+        ),
+        progress=ProgressConfig(**raw["progress"]),
+        plotting=PlottingConfig(
+            pls_file=raw["plotting"]["pls_file"],
+            corner_backend=raw["plotting"]["corner_backend"],
+            n_posterior_samples=int(raw["plotting"]["n_posterior_samples"]),
+            reconstructed_signal=ReconstructedSignalConfig(**raw["plotting"]["reconstructed_signal"]),
+        ),
+        simulation_hash=simulation_hash,
+        source_path=source_path,
+    )
+
+
+def _resolve_num_simulations_per_round(spec, num_rounds: int) -> list[int]:
+    """Scalar `spec` -> repeated `num_rounds` times; list `spec` -> length-checked.
+
+    Lives here (not in `sequential_npe.run_sequential_snpe`) so the
+    repeat-vs-validate decision is made once, at load time -- a malformed
+    per-round schedule fails immediately with a clear message rather than
+    partway through a long sequential run.
+    """
+    if isinstance(spec, (list, tuple)):
+        if len(spec) != num_rounds:
+            raise ValueError(
+                f"training.num_simulations_per_round has {len(spec)} entries "
+                f"but training.num_rounds = {num_rounds}; provide either a single "
+                "number (repeated every round) or a list with exactly num_rounds entries"
+            )
+        return [int(n) for n in spec]
+    return [int(spec)] * num_rounds
+
+
+def _compute_simulation_hash(*, template_name: str, priors: dict, frequency_grid: dict, foregrounds: list) -> str:
+    """Stable fingerprint of everything that determines what `simulator(theta)` produces.
+
+    The template (signal physics), the joint prior (which parameters exist
+    and their families/bounds -- not just their names: a differently-bounded
+    prior samples a different region of parameter space), the frequency
+    grid, and any foregrounds all change the *meaning* of a stored
+    `(theta, x)` pair. Training hyperparameters, storage layout, and
+    run-naming deliberately do not feed into this -- they change how a
+    posterior is fit to the simulations, not what the simulations are.
+    """
+    payload = json.dumps(
+        {"template": template_name, "priors": priors, "frequency_grid": frequency_grid, "foregrounds": foregrounds},
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def dump_config(config: Config, path) -> None:
+    """Write a YAML snapshot of `config` to `path` (the `outputs/<run_name>/config_used.yaml` reproducibility record).
+
+    `dataclasses.asdict` recursively converts every nested dataclass to a
+    plain dict whose keys match the YAML schema's by construction (each
+    dataclass field is named after its YAML key) -- so `load_config` can
+    read this snapshot straight back into an equivalent `Config`. The two
+    derived/non-serializable fields (`simulation_hash`, recomputed from the
+    other sections; `source_path`, a `Path`) are dropped.
+    """
+    raw = dataclasses.asdict(config)
+    raw.pop("simulation_hash", None)
+    raw.pop("source_path", None)
+    with open(path, "w") as fh:
+        yaml.safe_dump(raw, fh, sort_keys=False)
