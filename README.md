@@ -39,17 +39,20 @@ manifests, `posteriors/{posterior,inference}_round<k>.pkl` checkpoints,
 
 ## Setup
 
-Target environment (already has everything below):
-`/sw/arch/RHEL9/EB_production/2024/software/Anaconda3/2024.06-1/bin/python3.12`
--- `torch` (CUDA), `sbi`, `nautilus`, `h5py`, `getdist`, `tqdm`, `matplotlib`,
-`tensorboard`, `pyyaml`.
-
-Install `sbi1opht` itself in editable mode so the 4 scripts and the notebook
-can `import sbi1opht`:
+Requires Python >=3.11. Clone the repo and install in editable mode -- this
+pulls in all required dependencies (`torch`, `sbi`, `nautilus-sampler`,
+`h5py`, `getdist`, `tqdm`, `matplotlib`, `tensorboard`, `pyyaml`)
+automatically:
 
 ```bash
-/sw/arch/RHEL9/EB_production/2024/software/Anaconda3/2024.06-1/bin/python3.12 -m pip install -e .
+pip install -e .
 ```
+
+A CUDA-enabled `torch` build is recommended for the GPU-batched simulation
+and training workflows, but is not required (`simulator.device: "auto"` in
+the config falls back to CPU). If you need a specific CUDA version, install
+`torch` separately first by following the instructions at
+https://pytorch.org/get-started/locally/, then run `pip install -e .`.
 
 ## Configuration
 
@@ -127,12 +130,11 @@ interactive sliders (via `ipywidgets.interact`) for the bubble-envelope
 `Omega_GW` spectrum (overlaid on the PLS curve) and for the simulated
 `log10(Data_AA)`/`log10(Data_TT)` data vectors. The data-vector widget calls
 `Simulator` directly, so it can never numerically diverge from what
-`run_sequential_sbi.py` actually trains on. Requires a Jupyter kernel pointing
-at the Anaconda interpreter above with `sbi1opht` + `ipywidgets` installed,
-e.g.:
+`run_sequential_sbi.py` actually trains on. Requires a Jupyter kernel with
+`sbi1opht` + `ipywidgets` installed (`pip install -e ".[notebook]"`), e.g.:
 
 ```bash
-/sw/arch/.../Anaconda3/2024.06-1/bin/python3.12 -m ipykernel install --user --name sbi1opht --display-name "Python (sbi1opht)"
+python -m ipykernel install --user --name sbi1opht --display-name "Python (sbi1opht)"
 ```
 
 ## SLURM jobs
