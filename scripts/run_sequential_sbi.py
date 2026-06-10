@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Primary workflow: sequential NPE (req #2) -- generation and training, merged.
+"""Primary workflow: sequential NPE -- generation and training, merged.
 
 Sequential SNPE is intrinsically interleaved: round `k`'s simulations must be
 drawn from round `(k-1)`'s posterior (`posterior.set_default_x(x_o)`), so

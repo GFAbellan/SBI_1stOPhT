@@ -1,4 +1,4 @@
-"""Foreground-template registry (req #7): mirrors `templates/base.py`.
+"""Foreground-template registry: mirrors `templates/base.py`.
 
 Empty today -- no astrophysical foreground is implemented yet -- but the
 extension point is real: a foreground contributes an *additive* term to the

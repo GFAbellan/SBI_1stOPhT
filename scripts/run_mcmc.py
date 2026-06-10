@@ -78,9 +78,9 @@ def _gaussian_lognormal_mixture_log_likelihood(Omega_GW, Omega_noise, D):
     nontrivial weighting only arises in the legacy-binning mode, which the
     original flagged as an open methodological question ("leads to huge bias
     in the Aa and Ap posteriors... I should ask people or find reference MCMC
-    codes to understand this better"). Out of scope here per req #8/#5: this
-    ports the formula as used by the active (no-old-binning) pipeline, not
-    the disputed legacy-binning variant.
+    codes to understand this better"). Out of scope here: this
+    implements the formula as used by the active (no-old-binning) pipeline,
+    not the disputed legacy-binning variant.
     """
     Omega_total = Omega_noise + Omega_GW
     log_gaussian = -(constants.N_CHUNK / 2.0) * np.sum(((D - Omega_total) / Omega_total) ** 2)
@@ -93,9 +93,8 @@ def _make_log_likelihood(template, f, x_o, param_names):
 
     Computed in `float64` (unlike `Simulator`'s training-time `float32`):
     this is a one-point-at-a-time CPU evaluation inside a nested-sampling
-    loop -- precision costs nothing here, and matches what the original's
-    `juliacall`-bridged `Omega_*` calls actually computed in (Julia's
-    default `Float64`).
+    loop -- precision costs nothing here, and matches the precision the
+    `Omega_*` calls were originally computed in.
 
     `x_o`: `(1, 2*n_freq)` -- the shared mock observation, split into the
     `[log10(D_AA) | log10(D_TT)]` halves and exponentiated once, up front
@@ -116,7 +115,7 @@ def _make_log_likelihood(template, f, x_o, param_names):
         theta_signal, P, A = theta[:n_sig], theta[n_sig], theta[n_sig + 1]
 
         # Shared between AA/TT in the active (no-old-binning) procedure -- see
-        # `different_signals_newbin` and `simulator.Simulator._simulate_chunk`.
+        # `simulator.Simulator._simulate_chunk`.
         Omega_GW = _eval_omega_gw(template, f64, theta_signal)
         Omega_noise_AA = _eval_omega_noise(noise.Omega_noiseh2_AA, f64, P, A)
         Omega_noise_TT = _eval_omega_noise(noise.Omega_noiseh2_TT, f64, P, A)

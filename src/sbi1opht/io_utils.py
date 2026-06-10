@@ -1,9 +1,9 @@
-"""Batch-fashion simulation storage (req #11): plain-`h5py` HDF5, no JLD2/Julia.
+"""Batch-fashion simulation storage: plain-`h5py` HDF5.
 
 A "batch directory" (e.g. `outputs/<run_name>/simulations/round_<k>/`) holds
 `batch_00000.h5`, `batch_00001.h5`, ... -- each an HDF5 file with `"data"`/
-`"params"` datasets, mirroring the original `write_sample2`'s `(data, params)`
-pairing -- plus one `manifest.json` describing the directory as a whole
+`"params"` datasets, following a `(data, params)` pairing -- plus one
+`manifest.json` describing the directory as a whole
 (`{n_batches, batch_size, total_sims, data_length, param_names, config_hash}`).
 
 The manifest's `config_hash` is an opaque string supplied by the caller (see
@@ -56,8 +56,7 @@ def write_batches(
     """Split `(data, params)` into `batch_size`-row chunks, write them, and write a manifest.
 
     `data`: `(N, data_length)`, `params`: `(N, len(param_names))` -- torch
-    tensors or numpy arrays, rows aligned 1:1 (same convention as
-    `write_sample2`'s `(data_total, params_total)` pairing).
+    tensors or numpy arrays, rows aligned 1:1.
 
     Clears any pre-existing `batch_*.h5`/`manifest.json` in `directory` first,
     so a re-run (e.g. resuming a round after a crash) can't leave stale
@@ -95,9 +94,8 @@ def write_batches(
 def load_all_batches(directory) -> tuple[np.ndarray, np.ndarray]:
     """Glob `batch_*.h5` in `directory`, load, and concatenate -> `(data, params)`.
 
-    Mirrors the `glob.glob("batch_*.jld2")` + load-and-`vcat` loop in
-    `generate_data_and_train_bubble.ipynb`; sorted glob order matches the
-    `batch_%05d` zero-padded naming so concatenation order is deterministic.
+    Sorted glob order matches the `batch_%05d` zero-padded naming so
+    concatenation order is deterministic.
     """
     paths = sorted(Path(directory).glob("batch_*.h5"))
     if not paths:

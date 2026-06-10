@@ -1,4 +1,4 @@
-"""Frequency-grid construction (req #6: no coarse-graining by default).
+"""Frequency-grid construction (no coarse-graining by default).
 
 Two modes, selected by `config.frequency_grid.mode`:
 
@@ -7,25 +7,22 @@ Two modes, selected by `config.frequency_grid.mode`:
   `f_1000bins_nonUnif_alpha0p75.dat`). The simulator evaluates signal+noise
   *directly* on this grid -- no coarse-graining -- so a draw has
   `data_length = n_freq = 1000` per channel (`x` has length `2 * 1000 =
-  2000`). This is the grid `different_signals_newbin` is actually run on by
-  the active pipeline.
+  2000`). This is the grid the active pipeline actually runs on.
 
-- **`legacy_full_resolution_with_binning`** (opt-in, slow): reproduces the
-  older `different_signals_train` procedure -- evaluate on the full
+- **`legacy_full_resolution_with_binning`** (opt-in, slow): reproduces an
+  older procedure -- evaluate on the full
   `f = range(3e-5, 0.5, step=1e-6)` grid (499971 points), then
   inverse-noise-weighted-average the points above ~0.003 Hz into 1000 log
   bins, keeping the first 2970 points at full resolution
   (`data_length = 2970 + 1000 = 3970` per channel, `x` has length `7940`).
-  Ported faithfully from `useful_functions.binning` +
-  `different_signals_train` (different_signals.jl:835-925), **including** an
-  apparent bug: the TT-channel coarse-graining weights are computed from
-  `Omega_noiseh2_AA` rather than `Omega_noiseh2_TT` (different_signals.jl:914)
-  -- preserved rather than "fixed" per req #8's identical-physics mandate
-  (flag it for the user if they want it changed). Requires a per-sample
-  generation strategy (the full-resolution chi-square combination does not
-  fit a large batch in memory) and is therefore much slower than the default
-  -- kept only so historical results can be reproduced/compared, not for
-  active SNPE training.
+  This mode preserves an apparent bug: the TT-channel coarse-graining weights
+  are computed from `Omega_noiseh2_AA` rather than `Omega_noiseh2_TT`
+  -- preserved rather than "fixed", for fidelity with previously validated
+  results (flag it for the user if they want it changed). Requires a
+  per-sample generation strategy (the full-resolution chi-square combination
+  does not fit a large batch in memory) and is therefore much slower than the
+  default -- kept only so historical results can be reproduced/compared, not
+  for active SNPE training.
 """
 from __future__ import annotations
 
@@ -38,8 +35,8 @@ import torch
 from .paths import DATA_DIR
 
 # Fixed by the original driver scripts' `f = range(start=3e-5, stop=0.5, step=1e-6)`
-# and by `useful_functions.binning`'s hard-coded `f[2971:end]` split (Julia
-# 1-indexed -- `2970` below is its 0-indexed equivalent: `f[2970:]` in Python).
+# and by the hard-coded 1-indexed `f[2971:end]` split -- `2970` below is its
+# 0-indexed equivalent: `f[2970:]` in Python.
 _LEGACY_FULL_GRID_START = 3.0e-5
 _LEGACY_FULL_GRID_STOP = 0.5
 _LEGACY_FULL_GRID_LENGTH = 499_971  # (stop - start) / step + 1, with step = 1e-6
@@ -53,10 +50,10 @@ class LegacyBinning:
 
     Depends only on the frequency grid (not on any simulated sample), so it
     is built once and reused for every draw. Restricted to the `(f_filtered,
-    bin_index)` pair that the bubble-collision generator (`zBroken_powerlaw`)
-    actually consumes -- `useful_functions.binning` also returns `idx_26`/
-    `logbins_26`, but those feed only the *other* signal-type generators
-    (`zPowerLaw`/`zPeak`/`zWiggly`/...), which are out of scope (req #5).
+    bin_index)` pair that the bubble-collision generator actually consumes --
+    the original binning routine also returns `idx_26`/`logbins_26`, but those
+    feed only the *other* signal-type generators (`zPowerLaw`/`zPeak`/
+    `zWiggly`/...), which are out of scope here.
     """
 
     f_filtered: torch.Tensor  # (n_filtered,) = f[n_head:], float64
@@ -84,16 +81,16 @@ def _build_legacy_full_grid() -> torch.Tensor:
     """The full-resolution grid `range(3e-5, 0.5, step=1e-6)` (499971 points).
 
     `np.linspace(start, stop, n)` with `n = (stop - start)/step + 1 = 499971`
-    lands exactly on `stop`, matching Julia's inclusive `start:step:stop`.
+    lands exactly on `stop`, matching an inclusive `start:step:stop` range.
     """
     f = np.linspace(_LEGACY_FULL_GRID_START, _LEGACY_FULL_GRID_STOP, _LEGACY_FULL_GRID_LENGTH)
     return torch.as_tensor(f, dtype=torch.float64)
 
 
 def _build_legacy_binning(f: torch.Tensor) -> LegacyBinning:
-    """Port of `useful_functions.binning(f)` (lines 1-26), trimmed to `(f_filtered, idx)`.
+    """Compute the binning assignment `(f_filtered, idx)` for the legacy grid.
 
-    Julia (1-indexed source):
+    Equivalent to (1-indexed formulation):
         f_filtered = f[2971:end]
         logbins    = 10 .^ range(log10(f[2971]), stop=log10(0.5), length=1000)
         idx        = [searchsortedlast(logbins, f_filtered[i]) for i in eachindex(f_filtered)]
@@ -110,8 +107,8 @@ def _build_legacy_binning(f: torch.Tensor) -> LegacyBinning:
     f_filtered = f_np[_LEGACY_HEAD_LENGTH:]
     logbins = 10.0 ** np.linspace(np.log10(f_filtered[0]), np.log10(_LEGACY_FULL_GRID_STOP), _LEGACY_N_BINS)
     bin_index = np.searchsorted(logbins, f_filtered, side="right")
-    bin_index[0] = 1  # Julia's `idx[1] = 1`: guards against sub-ULP `logbins[0] > f_filtered[0]` from the log/exp round-trip
-    bin_index = bin_index - 1  # Julia's 1-indexed bin label -> 0-indexed array position
+    bin_index[0] = 1  # guards against sub-ULP `logbins[0] > f_filtered[0]` from the log/exp round-trip
+    bin_index = bin_index - 1  # convert from a 1-indexed bin label to a 0-indexed array position
     return LegacyBinning(
         f_filtered=torch.as_tensor(f_filtered, dtype=torch.float64),
         bin_index=torch.as_tensor(bin_index, dtype=torch.int64),
@@ -142,8 +139,7 @@ def coarse_grain(
 ) -> torch.Tensor:
     """Inverse-noise-weighted average of `data_full` into `legacy_binning`'s bins.
 
-    Vectorized port of the coarse-graining loop in `different_signals_train`
-    (different_signals.jl:882-894, mirrored at :910-922 for the TT channel):
+    Vectorized form of the coarse-graining loop applied to each channel:
     each retained high-frequency point contributes `data * w` and `w` (with
     `w = 1/Omega_noise`) to its assigned bin; each bin is then the
     inverse-variance-weighted mean of the points inside it. The result is the

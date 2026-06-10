@@ -1,4 +1,4 @@
-"""YAML config loading -> validated, immutable `Config` (req #10).
+"""YAML config loading -> validated, immutable `Config`.
 
 One YAML file (`config/default_config.yaml`, or any user copy of it) drives
 every script: fiducial parameters, priors, frequency-grid choice, simulator/

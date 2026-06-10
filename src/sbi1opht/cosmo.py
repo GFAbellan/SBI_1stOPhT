@@ -1,9 +1,9 @@
 """Cosmological redshift factors: `Fhsqr`, `aHovera`.
 
-1:1 port of `Fhsqr`/`aHovera` (different_signals.jl:13-27), including the
-g*/g*S (Saikawa-Shirai) interpolation tables they depend on. These are
-template-independent cosmology facts -- any 1stOPhT signal needs them --
-so they live outside `templates/`.
+Implements `Fhsqr`/`aHovera`, including the g*/g*S (Saikawa-Shirai)
+interpolation tables they depend on. These are template-independent
+cosmology facts -- any 1stOPhT signal needs them -- so they live outside
+`templates/`.
 """
 from __future__ import annotations
 
@@ -20,9 +20,8 @@ def _load_table(csv_path):
     The CSV header reads `"gstar","T/GeV"`, which is misleading: column 0 is
     actually log10(T/GeV) (range roughly [-8, 12]) and column 1 is the g*/g*S
     value (range roughly [3.4, 106]) -- confirmed numerically against how
-    different_signals.jl consumes these tables (always as `gstar_itp(log10(T))`).
-    Julia loads with `header=false, skipto=2`, i.e. skip the literal header row;
-    mirrored here with `skiprows=1`.
+    these tables are consumed (always as `gstar_itp(log10(T))`).
+    The literal header row is skipped via `skiprows=1`.
     """
     table = np.loadtxt(csv_path, delimiter=",", skiprows=1)
     log10_T, value = table[:, 0], table[:, 1]
@@ -40,13 +39,11 @@ _LOG10_T_GSSTAR, _GSSTAR_VALUE = _load_table(DATA_DIR / "gSstar_SaikawaShirai.cs
 def _linear_interp_extrap(x_table: torch.Tensor, y_table: torch.Tensor, x_query: torch.Tensor) -> torch.Tensor:
     """Linear interpolation that *extrapolates linearly* outside the table range.
 
-    Mirrors Julia's `extrapolate(interpolate((x,), y, Gridded(Linear())), Line())`
-    boundary condition exactly: beyond the table edges, the line is continued
-    using the slope of the nearest segment. `numpy`/`torch` built-in
-    interpolation routines instead *clamp* outside the table range, which
-    would silently diverge from the original for any T outside the tabulated
-    range -- so this is a faithfulness-critical custom routine, not a
-    convenience wrapper.
+    Beyond the table edges, the line is continued using the slope of the
+    nearest segment. `numpy`/`torch` built-in interpolation routines instead
+    *clamp* outside the table range, which would silently change the result
+    for any T outside the tabulated range -- so this is a
+    faithfulness-critical custom routine, not a convenience wrapper.
     """
     x_table = x_table.to(device=x_query.device, dtype=x_query.dtype)
     y_table = y_table.to(device=x_query.device, dtype=x_query.dtype)
@@ -68,18 +65,12 @@ def gSstar(T: torch.Tensor) -> torch.Tensor:
 
 
 def Fhsqr(T: torch.Tensor) -> torch.Tensor:
-    """Redshift coefficient `h^2 (H_*/H_0)^2 (a_*/a_0)^4`.
-
-    1:1 port of `Fhsqr` (different_signals.jl:13-19). T in GeV.
-    """
+    """Redshift coefficient `h^2 (H_*/H_0)^2 (a_*/a_0)^4`. T in GeV."""
     g_ref = constants.G_STAR_REF
     return 1.655e-5 * (gstar(T) / g_ref) * (g_ref / gSstar(T)) ** (4.0 / 3.0)
 
 
 def aHovera(T: torch.Tensor) -> torch.Tensor:
-    """Redshifted Hubble rate `a_* (H_*/a)` [Hz].
-
-    1:1 port of `aHovera` (different_signals.jl:21-27). T in GeV.
-    """
+    """Redshifted Hubble rate `a_* (H_*/a)` [Hz]. T in GeV."""
     g_ref = constants.G_STAR_REF
     return 2.423e-5 * (T / 100.0) * (gstar(T) / g_ref) ** 0.5 * (g_ref / gSstar(T)) ** (1.0 / 3.0)

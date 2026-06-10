@@ -6,8 +6,8 @@ own per-round batches inline, see `sequential_npe.run_sequential_snpe`):
 held-out evaluation/validation sets, debugging the simulator on a fresh
 prior draw, or building a baseline dataset for a future non-sequential
 comparison. Draws `theta ~ prior`, simulates `x = simulator(theta)`
-(chunked + progress-barred, req #12), and writes it batch-fashion via
-`io_utils.write_batches` (req #11) to
+(chunked + progress-barred), and writes it batch-fashion via
+`io_utils.write_batches` to
 `outputs/<run_name>/simulations/<label>/`.
 
 Usage (cluster-launchable, no interactive prompts):
