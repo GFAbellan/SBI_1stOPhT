@@ -4,9 +4,7 @@ Pure-Python sequential-NPE (SNPE) pipeline for reconstructing the LISA
 stochastic gravitational-wave background (SGWB) sourced by 1st-order phase
 transitions (1stOPhT) -- starting with the bubble-collision envelope template.
 
-A from-scratch, single-language rewrite of the bubble-collision branch of
-`SGWB_SBI` (`GWBackFinder.jl` + `GWBackFinder_python`, bridged via
-`juliacall`): everything here -- physics (signal template, LISA noise model,
+Everything here -- physics (signal template, LISA noise model,
 cosmology), simulation, and SBI training -- is plain PyTorch/Python, and the
 non-sequential NPE training loop is replaced by **sequential** NPE
 (`sbi.inference.SNPE`/SNPE_C/APT). The bubble-collision posteriors are

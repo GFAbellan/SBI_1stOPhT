@@ -4,10 +4,10 @@ Factors out what was duplicated across the original notebooks
 (`Plots_bubbles.ipynb`, `Plot_signal_slider.ipynb`, ...): the `rc`/LaTeX
 styling block (`apply_paper_style`), PLS-curve loading (`load_pls_curve`),
 and `getdist`-based corner plotting (`make_corner_plot`) -- plus two
-capabilities the rewrite adds: `plot_loss_curves` (req #13, reading directly
+further capabilities: `plot_loss_curves` (reading directly
 from `inference.summary` rather than parsing TensorBoard event files -- see
 the simplification noted in `sequential_npe.run_sequential_snpe`'s docstring)
-and `plot_signal_noise_bands` (req #15: a standalone reconstructed-signal-
+and `plot_signal_noise_bands` (a standalone reconstructed-signal-
 and-noise figure with credible-interval bands and a PLS overlay -- the
 original only ever drew this as a small inset, mutually exclusive with the
 MCMC-comparison corner plot).
@@ -192,7 +192,7 @@ def make_corner_plot(
 
 
 def plot_loss_curves(summary: dict, *, rounds: Optional[Sequence[int]] = None, out_path: Optional[Path] = None):
-    """Per-round training/validation loss curves, read straight from `inference.summary` (req #13).
+    """Per-round training/validation loss curves, read straight from `inference.summary`.
 
     `summary["epochs_trained"]` holds one entry per round trained so far;
     `summary["training_log_probs"]`/`["validation_log_probs"]` are the
@@ -253,9 +253,9 @@ def plot_signal_noise_bands(
     n_theta_draws: int = 5000,
     out_path: Optional[Path] = None,
 ):
-    """Standalone reconstructed-signal-and-noise figure with PLS overlay (req #15).
+    """Standalone reconstructed-signal-and-noise figure with PLS overlay.
 
-    The new capability requested beyond `Plots_bubbles.ipynb`, which only
+    A capability beyond `Plots_bubbles.ipynb`, which only
     ever drew this as a small corner-plot inset and only when
     `show_mcmc_comparison = False` -- `show_reconstructed_signal` and
     `show_mcmc_comparison` were mutually exclusive ("to avoid very crowded
@@ -269,8 +269,7 @@ def plot_signal_noise_bands(
     against the `(n_freq,)` grid -- a speed/clarity improvement over the
     original's per-draw Python loop with `tqdm`), then plots the
     `central_statistic` curve ("median", matching the original's
-    `np.median`; "mean" also selectable -- req #15 says "mean values", the
-    original computed medians, so both are exposed via config) plus shaded
+    `np.median`; "mean" also selectable via config) plus shaded
     bands at each of `credible_intervals` (default 68%/95%, i.e. the
     16-84 / 2.5-97.5 percentiles -- the original's hard-coded choice), with
     the fiducial (truth) curve overlaid as a dotted reference and the PLS

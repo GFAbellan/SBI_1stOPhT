@@ -1,4 +1,4 @@
-# Canonical config for the bubble-collision sequential-NPE pipeline (req #10).
+# Canonical config for the bubble-collision sequential-NPE pipeline.
 #
 # Every script (`run_sequential_sbi.py`, `generate_simulations.py`,
 # `run_mcmc.py`, `plot_results.py`) and `Plot_signal_slider.ipynb` reads one
@@ -9,18 +9,18 @@
 
 run_name: "bubble_env_WIDE_1000binsNonUnif"   # namespaces outputs/<run_name>/...
 
-# Which 1stOPhT signal template to fit (req #5/#7). Must be a name registered
+# Which 1stOPhT signal template to fit. Must be a name registered
 # in sbi1opht.templates.TEMPLATE_REGISTRY -- "bubble_envelope" is the only one
 # today; adding e.g. "sound_wave" later requires no changes here beyond the name.
 template:
   name: "bubble_envelope"
 
-# Astrophysical foregrounds (req #7): additive Omega_fg(f; theta_fg) contributions,
+# Astrophysical foregrounds: additive Omega_fg(f; theta_fg) contributions,
 # summed into the total signal before the chi-square-like combination. None
 # implemented yet -- this stays empty until sbi1opht.foregrounds gains one.
 foregrounds: []
 
-# The grid the simulator evaluates signal+noise spectra on (req #6).
+# The grid the simulator evaluates signal+noise spectra on.
 frequency_grid:
   # "precomputed_1000bin" (default): no coarse-graining -- evaluate directly on
   #   one of the 1000-point grids below (data_length = 2*1000 = 2000). This is
@@ -45,9 +45,8 @@ fiducials:
 mock_observation:
   seed: 1234   # fixes the noise realization -- the ONE shared x_o every script targets (see simulator.generate_or_load_mock_observation)
 
-# Joint prior over template.param_names + ["P", "A"], in that order (req #10:
-# "default = current code's"). These are the original pipeline's "narrow"
-# priors (use_narrow_priors = True). The "wide" alternative it also defined
+# Joint prior over template.param_names + ["P", "A"], in that order. These
+# are the "narrow" priors (use_narrow_priors = True). A "wide" alternative
 # is documented below for quick swapping:
 
 priors:
@@ -65,10 +64,10 @@ simulator:
   simulation_batch_size: 4096   # GPU-throughput knob, decoupled from storage.batch_size
 
 storage:
-  batch_size: 64        # rows per stored batch_*.h5 file (req #11)
+  batch_size: 64        # rows per stored batch_*.h5 file
   compression: "gzip"
 
-# Sequential-SNPE details (req #2, #12, #13).
+# Sequential-SNPE details.
 training:
   num_rounds: 5
   # One entry per round, or a single number repeated for every round
@@ -87,15 +86,15 @@ training:
   # alternatives (sequential_npe.build_embedding_net).
   embedding_net: {type: "online_normalizer", use_average_std: false, output_dim: 64}
 
-progress:        # req #12
+progress:
   show_simulation_progress: true
   show_training_progress: true
 
-plotting:        # req #13, #15
+plotting:
   pls_file: "plis_LISA_new_noise.dat"
   corner_backend: "getdist"
   n_posterior_samples: 50000
   reconstructed_signal:
     n_theta_draws: 5000
-    central_statistic: "median"   # "median" (matches the original + coherent with percentile CIs) or "mean"
+    central_statistic: "median"   # "median" (coherent with percentile CIs) or "mean"
     credible_intervals: [0.68, 0.95]

@@ -1,4 +1,4 @@
-"""Signal-template registry: the drop-in extension mechanism (req #7).
+"""Signal-template registry: the drop-in extension mechanism.
 
 A "template" is a parametrized 1stOPhT GW energy-density spectrum
 Omega_GW(f; theta_signal). Adding a new one (sound waves, turbulence, ...)

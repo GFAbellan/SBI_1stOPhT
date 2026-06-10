@@ -1,4 +1,4 @@
-"""Sequential NPE (req #2): `OnlineNormalizer` + the multi-round SNPE_C loop.
+"""Sequential NPE: `OnlineNormalizer` + the multi-round SNPE_C loop.
 
 Why sequential: the bubble-collision posteriors are extremely narrow relative
 to the prior -- non-sequential NPE wastes most of its simulation budget in
@@ -141,9 +141,9 @@ def run_sequential_snpe(
     Round 0 draws `theta` from `prior`; every later round `k` draws from
     `posterior.set_default_x(x_o)` -- the posterior trained on rounds `0..k-1`,
     focused on the actual observation -- so simulation budget concentrates
-    where the posterior mass for *this* `x_o` actually lives (the whole point
-    of req #2: with a prior much wider than the true posterior, non-sequential
-    NPE wastes most of its budget on irrelevant regions). `proposal=None` is
+    where the posterior mass for *this* `x_o` actually lives (with a prior
+    much wider than the true posterior, non-sequential NPE would waste most
+    of its budget on irrelevant regions). `proposal=None` is
     passed to `append_simulations` for round 0 (theta sampled from the prior;
     `SNPE_C` trains it with the plain MLE loss) and `proposal=proposal` for
     later rounds (theta sampled off-prior; `SNPE_C`'s atomic loss corrects for
@@ -152,14 +152,14 @@ def run_sequential_snpe(
     prior-distributed).
 
     Writes, per round `k`: the simulated batch
-    (`run_dir/simulations/round_k/batch_*.h5` + manifest, req #11/#12) and two
+    (`run_dir/simulations/round_k/batch_*.h5` + manifest) and two
     checkpoints, `posteriors/{posterior,inference}_round{k}.pkl`. The
     `inference` checkpoint is what makes resuming possible (it already holds
     every prior round's simulations/proposals -- reload it and continue from
     round `k`, e.g. after a cluster job's wall-time limit interrupts a long
     sequential run); it also carries `inference.summary` (per-epoch
     training/validation log-probs accumulated over every round trained so
-    far, req #13) for `plotting.plot_loss_curves` -- see
+    far) for `plotting.plot_loss_curves` -- see
     `load_inference_checkpoint`.
 
     `config.training.num_simulations_per_round` is assumed already resolved by

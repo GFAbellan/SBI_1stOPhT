@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""All posterior plotting (req #9, #13, #15) -- three subcommands sharing config/template/posterior loading.
+"""All posterior plotting -- three subcommands sharing config/template/posterior loading.
 
     plot_results.py corner       --config cfg.yaml --posterior posteriors/posterior_round4.pkl [--compare-mcmc mcmc/nautilus_samples.npz] [--n-samples 50000]
     plot_results.py loss-curves  --config cfg.yaml [--checkpoint posteriors/inference_round4.pkl] [--round 4]
@@ -13,9 +13,9 @@ parameters -- with an optional `--compare-mcmc` overlay of a `run_mcmc.py`
 observation, see `simulator.generate_or_load_mock_observation`, so the
 overlay is an apples-to-apples comparison). `loss-curves` reads
 `inference.summary` straight out of a pickled `inference_round*.pkl`
-checkpoint (req #13 -- see `plotting.plot_loss_curves`'s docstring for why
-this needs no TensorBoard parsing). `signal-bands` is the new standalone
-reconstructed-signal-and-noise figure (req #15, see
+checkpoint (see `plotting.plot_loss_curves`'s docstring for why
+this needs no TensorBoard parsing). `signal-bands` is the standalone
+reconstructed-signal-and-noise figure (see
 `plotting.plot_signal_noise_bands`).
 
 `--posterior`/`--compare-mcmc`/`--checkpoint` paths resolve relative to
@@ -60,7 +60,7 @@ def _names_and_labels(template):
 
     Labels mirror `Plots_bubbles.ipynb` cell 20's hard-coded `[..., r"$A_p$", r"$A_{\\rm acc}$"]`
     tail -- generalized by reading the signal-parameter labels off
-    `template.param_labels` (req #7: a new template supplies its own).
+    `template.param_labels` (a new template supplies its own).
     """
     return [*template.param_names, "P", "A"], [*template.param_labels, r"$A_p$", r"$A_{\rm acc}$"]
 
@@ -177,14 +177,14 @@ def main():
     p_corner.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: corner.pdf)")
     p_corner.set_defaults(func=_cmd_corner)
 
-    p_loss = subparsers.add_parser("loss-curves", help="Per-round training/validation loss curves (req #13)")
+    p_loss = subparsers.add_parser("loss-curves", help="Per-round training/validation loss curves")
     p_loss.add_argument("--config", required=True, help="Path to a YAML config (see config/default_config.yaml)")
     p_loss.add_argument("--checkpoint", default=None, help="inference_round*.pkl, relative to outputs/<run_name>/ unless absolute (default: the final round's)")
     p_loss.add_argument("--round", type=int, default=None, help="Plot only this round index (default: every round trained so far)")
     p_loss.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: loss_curves.pdf)")
     p_loss.set_defaults(func=_cmd_loss_curves)
 
-    p_bands = subparsers.add_parser("signal-bands", help="Reconstructed signal+noise credible-interval bands with PLS overlay (req #15)")
+    p_bands = subparsers.add_parser("signal-bands", help="Reconstructed signal+noise credible-interval bands with PLS overlay")
     p_bands.add_argument("--config", required=True, help="Path to a YAML config (see config/default_config.yaml)")
     p_bands.add_argument("--posterior", required=True, help="posterior_round*.pkl, relative to outputs/<run_name>/ unless absolute")
     p_bands.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: signal_noise_bands.pdf)")

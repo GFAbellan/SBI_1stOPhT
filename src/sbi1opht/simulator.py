@@ -1,9 +1,8 @@
-"""Batched signal+noise simulator (req #8: identical physics to the original).
+"""Batched signal+noise simulator.
 
-Faithful, GPU-batched PyTorch port of `different_signals_newbin`
-(different_signals.jl:928-986) -- the chi-square-like mock-data generator the
-active pipeline actually trains on. For one draw of `theta = (theta_signal, P,
-A)`, the procedure is:
+GPU-batched PyTorch implementation of the chi-square-like mock-data
+generator the active pipeline actually trains on. For one draw of
+`theta = (theta_signal, P, A)`, the procedure is:
 
 1. `std_signal = sqrt(Omega_signal(f, theta_signal))` -- **shared** between
    the AA and TT channels.
@@ -22,10 +21,8 @@ processes one `theta` at a time -- and chunks internally over
 `theta` batches (e.g. an entire sequential-SNPE round's `proposal.sample((N,))`)
 without managing GPU memory themselves.
 
-Precision (req #8 -- matters for *exact* fidelity, not just "close enough"):
-`template.omega_gw`/`noise.Omega_noiseh2_*` are evaluated in `float64` --
-matching the original, where `f`/`theta`/`P`/`A` are Julia `Float64`s and
-only the `CUDA.randn` combination is explicitly cast to `Float32`. This is
+Precision (matters for *exact* fidelity, not just "close enough"):
+`template.omega_gw`/`noise.Omega_noiseh2_*` are evaluated in `float64`. This is
 NOT a few-ULP nicety: `noise_Pacc`/`noise_Pims`'s intermediate products reach
 ~1e-54 at the low-frequency end of the grid (`f ~ 3e-5 Hz`) -- deep below
 `float32`'s subnormal floor (~1e-45) -- so evaluating the noise spectrum with
@@ -34,18 +31,18 @@ a `float32` grid silently zeroes out ~40% of `Omega_noiseh2_TT`'s bins
 `float64` likelihood (e.g. `run_mcmc.py`) evaluated against it. Only
 `std_signal`/`std_noise` -- the `sqrt(Omega_*)` actually multiplying the
 `(N_CHUNK,)` Gaussian draws -- are cast down to `float32` for the
-GPU-resident random-number combination, mirroring the original's
-Float64-physics-then-Float32-randn split exactly.
+GPU-resident random-number combination, i.e. signal/noise spectra are
+computed in float64 and only the final noise-realization draw is cast to
+float32.
 
-In `legacy_full_resolution_with_binning` mode (opt-in, req #6), `Data_AA`/
+In `legacy_full_resolution_with_binning` mode (opt-in), `Data_AA`/
 `Data_TT` are additionally inverse-noise-weighted-coarse-grained before the
-final `log10`, faithfully reproducing `different_signals_train`
-(different_signals.jl:835-925) -- including the apparent AA-weight-reused-
-for-TT bug (see `_legacy_coarse_grain` and `frequency_grid`'s module
-docstring). That mode cannot batch across samples (the full-resolution
-combination needs `(n_eval=499971, N_CHUNK)` float32 tensors per draw, ~188 MB
-each) and is therefore processed one sample at a time -- orders of magnitude
-slower, kept only to reproduce/compare against historical results.
+final `log10` -- including the apparent AA-weight-reused-for-TT quirk (see
+`_legacy_coarse_grain` and `frequency_grid`'s module docstring). That mode
+cannot batch across samples (the full-resolution combination needs
+`(n_eval=499971, N_CHUNK)` float32 tensors per draw, ~188 MB each) and is
+therefore processed one sample at a time -- orders of magnitude slower, kept
+only to reproduce/compare against historical results.
 """
 from __future__ import annotations
 
@@ -91,7 +88,7 @@ class Simulator:
         # float64, NOT float32 (see module docstring): `template.omega_gw`/`noise.Omega_noiseh2_*`
         # are evaluated on this grid, and their intermediate terms underflow float32's subnormal
         # range at the low-frequency end. Only `std_signal`/`std_noise` get cast to float32, in
-        # `_simulate_chunk`/`_channel_data`, right before the CUDA.randn-style combination.
+        # `_simulate_chunk`/`_channel_data`, right before the random-number combination.
         self.f = frequency_grid.f_eval.to(device=self.device, dtype=torch.float64)
         if frequency_grid.legacy_binning is not None:
             warnings.warn(
@@ -132,7 +129,7 @@ class Simulator:
         return torch.randn(shape, device=self.device, dtype=torch.float32, generator=generator)
 
     def _simulate_chunk(self, theta: torch.Tensor, generator: Optional[torch.Generator]) -> torch.Tensor:
-        """One internally-batched pass of `different_signals_newbin` over `theta: (B, ...)` (float64)."""
+        """One internally-batched pass of the chi-square-like generator over `theta: (B, ...)` (float64)."""
         n_sig = self.n_signal_params
         theta_signal = theta[:, :n_sig]
         P = theta[:, n_sig : n_sig + 1]
@@ -173,25 +170,22 @@ class Simulator:
         return (c_signal + c_noise).mean(dim=-1)  # (B, F), linear scale -- log10 deferred (legacy mode coarse-grains first)
 
     def _legacy_coarse_grain(self, Data: torch.Tensor, P: torch.Tensor, A: torch.Tensor) -> torch.Tensor:
-        """Inverse-noise-weighted coarse-graining of linear-scale `Data`, per `different_signals_train`.
+        """Inverse-noise-weighted coarse-graining of linear-scale `Data`.
 
-        NOTE -- preserved quirk: the original computes the coarse-graining
-        weight from `Omega_noiseh2_AA` for *both* the AA and the TT channel
-        (different_signals.jl:886 and :914), an apparent copy-paste bug. The
-        weight is therefore identical for both channels (and so computed only
-        once, here, regardless of which channel's `Data` is passed in) --
-        kept faithful to the original rather than "fixed" per req #8 (see
-        also `frequency_grid`'s module docstring).
+        NOTE -- preserved quirk: the coarse-graining weight is computed from
+        `Omega_noiseh2_AA` for *both* the AA and the TT channel, an apparent
+        copy-paste bug. The weight is therefore identical for both channels
+        (and so computed only once, here, regardless of which channel's
+        `Data` is passed in) -- this is intentionally kept as-is rather than
+        corrected, since changing it would alter the simulator's output
+        distribution (see also `frequency_grid`'s module docstring).
 
-        Computed in float64 -- matching `different_signals_train`, where
-        `f_filtered` (sliced from the `Float64` range `f`), `P`/`A` (`z_N.val`,
-        `Float64`), and the `zeros(length(logbins))` accumulators are *all*
-        `Float64`; only the GPU chi-square combination is explicitly cast to
-        `Float32`. Near `f ~ 3e-3 Hz`, `Omega_noiseh2_AA` passes through
-        intermediate terms (`noise_Pacc`/`noise_Pims` ~ 1e-54) deep in
+        Computed in float64: `f_filtered`, `P`/`A`, and the bin accumulators
+        are all kept in float64. Near `f ~ 3e-3 Hz`, `Omega_noiseh2_AA` passes
+        through intermediate terms (`noise_Pacc`/`noise_Pims` ~ 1e-54) deep in
         float32's subnormal range -- computing it in float32 silently
         underflows to exactly `0.0`, poisoning the weighted average with
-        `inf`/`nan` (the same failure mode `_simulate_chunk` now avoids by
+        `inf`/`nan` (the same failure mode `_simulate_chunk` avoids by
         keeping `f`/`P`/`A` in float64 throughout, see the module docstring).
         `P`/`A` already arrive here as float64 (sliced from `_simulate_chunk`'s
         float64 `theta`). Only the final reciprocal -- a well-behaved `~1e11`

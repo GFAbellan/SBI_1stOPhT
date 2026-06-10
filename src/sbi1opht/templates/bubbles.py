@@ -1,9 +1,9 @@
 """Bubble-collision (envelope-approximation) 1stOPhT template.
 
-1:1 port of the `fb`/`Nbpl`/`Sbpl`/`omegaGWhsqr`/`Omega_bubble_coll_envelope`
-chain (different_signals.jl:34-82; envelope model of Lewicki & Vaskonen,
-arXiv:2208.11697 -- see also `constants.BUBBLE_ENVELOPE_*` for the fixed
-shape parameters and the carried-over `fb_over_beta` ambiguity note).
+Implements the `fb`/`Nbpl`/`Sbpl`/`omegaGWhsqr`/`Omega_bubble_coll_envelope`
+chain (envelope model of Lewicki & Vaskonen, arXiv:2208.11697 -- see also
+`constants.BUBBLE_ENVELOPE_*` for the fixed shape parameters and the
+`fb_over_beta` ambiguity note).
 """
 from __future__ import annotations
 
@@ -14,24 +14,24 @@ from .base import SignalTemplate, register_template
 
 
 def _fb(T, betaH, fb_over_beta):
-    """Spectral break frequency (different_signals.jl:34-36)."""
+    """Spectral break frequency."""
     return cosmo.aHovera(T) * fb_over_beta * betaH
 
 
 def _n_bpl(n1, n2, a1):
-    """Broken-power-law continuity normalization (different_signals.jl:38-40)."""
+    """Broken-power-law continuity normalization."""
     return 2.0 ** ((n1 - n2) / a1)
 
 
 def _s_bpl(f, n1, n2, a1, T, betaH, fb_over_beta):
-    """Broken-power-law shape factor (different_signals.jl:42-47)."""
+    """Broken-power-law shape factor."""
     fb_val = _fb(T, betaH, fb_over_beta)
     x = f / fb_val
     return _n_bpl(n1, n2, a1) * x**n1 * (1 + x**a1) ** ((n2 - n1) / a1)
 
 
 def _omega_gw_hsqr(f, T, betaH, kappa_alpha_blob, delta, n1, n2, a1, fb_over_beta):
-    """Generic broken-power-law GW energy-density spectrum (different_signals.jl:49-55)."""
+    """Generic broken-power-law GW energy-density spectrum."""
     p = q = 2
     return (
         cosmo.Fhsqr(T) * delta * kappa_alpha_blob**p * betaH ** (-q)
@@ -40,7 +40,7 @@ def _omega_gw_hsqr(f, T, betaH, kappa_alpha_blob, delta, n1, n2, a1, fb_over_bet
 
 
 def omega_bubble_coll_envelope(f, log10_T, log10_betaH, log10_kappaAlphaBlob):
-    """Bubble-collision envelope spectrum h^2 Omega_GW(f) (different_signals.jl:58-82).
+    """Bubble-collision envelope spectrum h^2 Omega_GW(f).
 
     `f`: (n_freq,) frequency grid [Hz]. The three `log10_*` arguments
     broadcast against `f` (pass them with a trailing singleton axis, e.g.
