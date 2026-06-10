@@ -1,0 +1,101 @@
+# Canonical config for the bubble-collision sequential-NPE pipeline (req #10).
+#
+# Every script (`run_sequential_sbi.py`, `generate_simulations.py`,
+# `run_mcmc.py`, `plot_results.py`) and `Plot_signal_slider.ipynb` reads one
+# of these via `sbi1opht.config.load_config` -- copy this file, edit what you
+# need, and pass `--config <your_copy.yaml>`. A snapshot of the *resolved*
+# config is written to `outputs/<run_name>/config_used.yaml` by every run, so
+# results stay reproducible even if you later edit this file.
+
+run_name: "bubble_env_WIDE_1000binsNonUnif"   # namespaces outputs/<run_name>/...
+
+# Which 1stOPhT signal template to fit (req #5/#7). Must be a name registered
+# in sbi1opht.templates.TEMPLATE_REGISTRY -- "bubble_envelope" is the only one
+# today; adding e.g. "sound_wave" later requires no changes here beyond the name.
+template:
+  name: "bubble_envelope"
+
+# Astrophysical foregrounds (req #7): additive Omega_fg(f; theta_fg) contributions,
+# summed into the total signal before the chi-square-like combination. None
+# implemented yet -- this stays empty until sbi1opht.foregrounds gains one.
+foregrounds: []
+
+# The grid the simulator evaluates signal+noise spectra on (req #6).
+frequency_grid:
+  # "precomputed_1000bin" (default): no coarse-graining -- evaluate directly on
+  #   one of the 1000-point grids below (data_length = 2*1000 = 2000). This is
+  #   what the active pipeline actually trains on.
+  # "legacy_full_resolution_with_binning" (opt-in, MUCH slower): reproduces the
+  #   older inverse-noise-weighted-coarse-graining procedure on the full
+  #   499971-point grid (data_length = 2*3970 = 7940) -- kept only to
+  #   reproduce/compare historical results, not for active SNPE training. When
+  #   selected, `precomputed_file` below is ignored.
+  mode: "precomputed_1000bin"
+  precomputed_file: "f_1000bins_nonUnif_alpha0p75.dat"   # alternative: "f_1000bins_Unif.dat"
+
+# Mock-observation truth values x_o is generated at -- the current pipeline's fiducials.
+# Keys must be exactly template.param_names + ["P", "A"]; see prior.prior_param_names.
+fiducials:
+  log10_T: 2.0                        # T_* = 100 GeV
+  log10_betaH: 1.6989700043360187     # beta_*/H_* = 50
+  log10_kappaAlphaBlob: -0.3010299956639812   # kappa*alpha/(1+alpha) = 0.5
+  P: 15.0
+  A: 3.0
+
+mock_observation:
+  seed: 1234   # fixes the noise realization -- the ONE shared x_o every script targets (see simulator.generate_or_load_mock_observation)
+
+# Joint prior over template.param_names + ["P", "A"], in that order (req #10:
+# "default = current code's"). These are the original pipeline's "narrow"
+# priors (use_narrow_priors = True). The "wide" alternative it also defined
+# is documented below for quick swapping:
+
+priors:
+#  log10_T:              {dist: uniform, low: 1.0,  high: 3.0}
+#  log10_betaH:          {dist: uniform, low: 1.0,  high: 3.0}
+#  log10_kappaAlphaBlob: {dist: uniform, low: -2.0, high: 0.0}
+  log10_T:              {dist: uniform, low: -1.0, high: 5.0}
+  log10_betaH:          {dist: uniform, low: 1.0,  high: 4.0}
+  log10_kappaAlphaBlob: {dist: uniform, low: -3.0, high: 0.0}
+  P: {dist: normal, loc: 15.0, scale: 3.0}    # Normal(15, 0.2*15)
+  A: {dist: normal, loc: 3.0,  scale: 0.6}    # Normal(3, 0.2*3)
+
+simulator:
+  device: "auto"                # "auto" (cuda if available else cpu) | "cuda" | "cpu"
+  simulation_batch_size: 4096   # GPU-throughput knob, decoupled from storage.batch_size
+
+storage:
+  batch_size: 64        # rows per stored batch_*.h5 file (req #11)
+  compression: "gzip"
+
+# Sequential-SNPE details (req #2, #12, #13).
+training:
+  num_rounds: 5
+  # One entry per round, or a single number repeated for every round
+  # (resolved + length-checked by config.load_config). Round 0 simulates from
+  # the prior; every later round simulates from posterior.set_default_x(x_o)
+  # -- concentrating budget on the actual observation's posterior mass.
+  num_simulations_per_round: [20000, 10000, 10000, 10000, 10000]
+  learning_rate: 1.0e-4
+  validation_fraction: 0.2
+  max_num_epochs: 100
+  training_batch_size: 256
+  show_train_summary: true
+  density_estimator: {model_type: "nsf", hidden_features: 64, num_transforms: 3}
+  # "online_normalizer" (default, see sequential_npe.OnlineNormalizer) is what
+  # the active pipeline settled on; "linear"/"mlp"/"identity" are documented
+  # alternatives (sequential_npe.build_embedding_net).
+  embedding_net: {type: "online_normalizer", use_average_std: false, output_dim: 64}
+
+progress:        # req #12
+  show_simulation_progress: true
+  show_training_progress: true
+
+plotting:        # req #13, #15
+  pls_file: "plis_LISA_new_noise.dat"
+  corner_backend: "getdist"
+  n_posterior_samples: 50000
+  reconstructed_signal:
+    n_theta_draws: 5000
+    central_statistic: "median"   # "median" (matches the original + coherent with percentile CIs) or "mean"
+    credible_intervals: [0.68, 0.95]

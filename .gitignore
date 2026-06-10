@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+# Outputs of runs (large simulation/checkpoint data) -- keep the directory itself
+outputs/*
+!outputs/.gitkeep
+
+# SLURM logs
+sbi-logs/
+*.out
+*.err

@@ -1,0 +1,78 @@
+# Variant of default_config.yaml (WIDE priors) testing whether a larger
+# per-round simulation budget closes the small SBI-vs-MCMC 1D-marginal
+# mismatch seen in `bubble_env_WIDE_1000binsNonUnif` (SBI posteriors on
+# log10_betaH/log10_kappaAlphaBlob came out slightly more peaked than
+# Nautilus's -- the textbook symptom of NPE being simulation-budget-limited).
+# Only `run_name` and `training.num_simulations_per_round` differ from
+# default_config.yaml (roughly doubled here); everything else -- including
+# the wide priors -- is identical, so the corner-plot comparison stays
+# apples-to-apples against the same shared mock observation/seed.
+
+run_name: "bubble_env_WIDE_1000binsNonUnif_moreSims"
+
+template:
+  name: "bubble_envelope"
+
+foregrounds: []
+
+frequency_grid:
+  mode: "precomputed_1000bin"
+  precomputed_file: "f_1000bins_nonUnif_alpha0p75.dat"
+
+fiducials:
+  log10_T: 2.0
+  log10_betaH: 1.6989700043360187
+  log10_kappaAlphaBlob: -0.3010299956639812
+  P: 15.0
+  A: 3.0
+
+mock_observation:
+  seed: 1234
+
+priors:
+  log10_T:              {dist: uniform, low: -1.0, high: 5.0}
+  log10_betaH:          {dist: uniform, low: 1.0,  high: 4.0}
+  log10_kappaAlphaBlob: {dist: uniform, low: -3.0, high: 0.0}
+  P: {dist: normal, loc: 15.0, scale: 3.0}
+  A: {dist: normal, loc: 3.0,  scale: 0.6}
+
+simulator:
+  device: "auto"
+  simulation_batch_size: 4096
+
+storage:
+  batch_size: 64
+  compression: "gzip"
+
+training:
+  num_rounds: 5
+  # Roughly doubled vs. default_config.yaml's [20000, 10000, 10000, 10000, 10000]
+  # -- more (theta, x) pairs spanning the true posterior (especially its tails
+  # along the log10_betaH/log10_kappaAlphaBlob ridge) should reduce NPE's
+  # tendency toward overconfident/too-narrow marginals.
+  # Round 4 bumped 20000 -> 40000 to sharpen A_p agreement with the MCMC
+  # cross-check (the one parameter still showing a slight residual mismatch);
+  # resimulated/retrained in place via --resume-from-round 4 (reloads
+  # {inference,posterior}_round3.pkl, redraws from posterior.set_default_x(x_o),
+  # overwrites round 4's checkpoints -- no need to rerun rounds 0-3).
+  num_simulations_per_round: [40000, 20000, 20000, 20000, 40000]
+  learning_rate: 1.0e-4
+  validation_fraction: 0.2
+  max_num_epochs: 100
+  training_batch_size: 256
+  show_train_summary: true
+  density_estimator: {model_type: "nsf", hidden_features: 64, num_transforms: 3}
+  embedding_net: {type: "online_normalizer", use_average_std: false, output_dim: 64}
+
+progress:
+  show_simulation_progress: true
+  show_training_progress: true
+
+plotting:
+  pls_file: "plis_LISA_new_noise.dat"
+  corner_backend: "getdist"
+  n_posterior_samples: 50000
+  reconstructed_signal:
+    n_theta_draws: 5000
+    central_statistic: "median"
+    credible_intervals: [0.68, 0.95]

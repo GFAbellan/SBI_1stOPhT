@@ -1,0 +1,155 @@
+# SBI_1stOPhT
+
+Pure-Python sequential-NPE (SNPE) pipeline for reconstructing the LISA
+stochastic gravitational-wave background (SGWB) sourced by 1st-order phase
+transitions (1stOPhT) -- starting with the bubble-collision envelope template.
+
+A from-scratch, single-language rewrite of the bubble-collision branch of
+`SGWB_SBI` (`GWBackFinder.jl` + `GWBackFinder_python`, bridged via
+`juliacall`): everything here -- physics (signal template, LISA noise model,
+cosmology), simulation, and SBI training -- is plain PyTorch/Python, and the
+non-sequential NPE training loop is replaced by **sequential** NPE
+(`sbi.inference.SNPE`/SNPE_C/APT). The bubble-collision posteriors are
+extremely narrow relative to the prior, so non-sequential NPE wastes most of
+its simulation budget far from the truth; sequential NPE concentrates each
+round's simulations where the posterior mass for the actual observation
+actually lives (`posterior.set_default_x(x_o)`).
+
+The codebase is also built to extend cleanly: `src/sbi1opht/templates/` and
+`src/sbi1opht/foregrounds/` are registry-based drop-in points for future
+1stOPhT templates (sound waves, turbulence, ...) and astrophysical
+foregrounds -- see [`templates/base.py`](src/sbi1opht/templates/base.py).
+
+## Layout
+
+```
+config/default_config.yaml   canonical, fully-commented config -- copy & edit, then --config your_copy.yaml
+data/                        static inputs (frequency grids, g*/g*S tables, PLS curve) -- read-only
+src/sbi1opht/                the installable package: physics + SBI machinery (see module docstrings)
+scripts/                     4 cluster-launchable entry points (see "Running" below)
+notebooks/                   Plot_signal_slider.ipynb -- interactive Omega_GW / data-vector explorer
+jobs/                        SLURM job templates for the 4 entry points
+outputs/<run_name>/          all run artifacts, namespaced by config.run_name (created on first run)
+```
+
+`outputs/<run_name>/` holds, per run: `config_used.yaml` (resolved-config
+snapshot), `mock_observation.h5` (the one shared, seed-fixed mock
+observation every script targets), `simulations/round_<k>/batch_*.h5` +
+manifests, `posteriors/{posterior,inference}_round<k>.pkl` checkpoints,
+`sbi-logs/` (TensorBoard event files), `mcmc/nautilus_samples.npz`, and
+`plots/`.
+
+## Setup
+
+Target environment (already has everything below):
+`/sw/arch/RHEL9/EB_production/2024/software/Anaconda3/2024.06-1/bin/python3.12`
+-- `torch` (CUDA), `sbi`, `nautilus`, `h5py`, `getdist`, `tqdm`, `matplotlib`,
+`tensorboard`, `pyyaml`.
+
+Install `sbi1opht` itself in editable mode so the 4 scripts and the notebook
+can `import sbi1opht`:
+
+```bash
+/sw/arch/RHEL9/EB_production/2024/software/Anaconda3/2024.06-1/bin/python3.12 -m pip install -e .
+```
+
+## Configuration
+
+Everything -- fiducial parameters, priors, frequency-grid mode, sequential-SNPE
+schedule, storage/progress/plotting options -- is driven by one YAML file; see
+the fully-commented [`config/default_config.yaml`](config/default_config.yaml)
+(its defaults reproduce the active pipeline's "narrow priors" configuration).
+Copy it, edit `run_name` plus whatever else you need, and pass
+`--config path/to/your_copy.yaml` to every script. Each run snapshots its
+*resolved* config to `outputs/<run_name>/config_used.yaml`, so results stay
+reproducible even if you later edit the source file.
+
+By default `frequency_grid.mode: precomputed_1000bin` evaluates directly on
+the precomputed 1000-bin grid (no coarse-graining, `data_length = 2000`);
+`mode: legacy_full_resolution_with_binning` is available as an opt-in to
+reproduce/compare against historical full-resolution results (orders of
+magnitude slower -- see `simulator.py`'s module docstring).
+
+## Running
+
+All four scripts are plain `argparse` CLIs -- no interactive prompts, safe to
+launch via SLURM (templates in `jobs/`, see below).
+
+**1. Sequential SBI (primary workflow)** -- runs the whole multi-round
+generation+training loop (sequential NPE is intrinsically interleaved: round
+`k`'s simulations are drawn from round `k-1`'s posterior, so they can't be
+split into independent batch steps beyond round 0):
+
+```bash
+python scripts/run_sequential_sbi.py --config config/default_config.yaml
+# interrupted by a wall-time limit? resume from the last completed round's checkpoint:
+python scripts/run_sequential_sbi.py --config config/default_config.yaml --resume-from-round 3
+```
+
+**2. Standalone simulation generation** -- a general prior-sampling tool,
+independently useful for held-out evaluation/validation sets, debugging the
+simulator, or future non-sequential baselines (the sequential loop above
+generates its own per-round batches inline):
+
+```bash
+python scripts/generate_simulations.py --config config/default_config.yaml \
+    --n-simulations 10000 [--label eval_set] [--seed 0]
+```
+
+**3. MCMC cross-check** -- nested sampling (Nautilus) over the *same* shared,
+seed-fixed mock observation, for an apples-to-apples comparison with the SBI
+posterior:
+
+```bash
+python scripts/run_mcmc.py --config config/default_config.yaml [--n-live 2000]
+```
+
+**4. Plotting** -- three subcommands sharing config/template/posterior loading,
+writing to `outputs/<run_name>/plots/`:
+
+```bash
+python scripts/plot_results.py corner       --config cfg.yaml --posterior posteriors/posterior_round4.pkl [--compare-mcmc mcmc/nautilus_samples.npz]
+python scripts/plot_results.py loss-curves  --config cfg.yaml [--checkpoint posteriors/inference_round4.pkl]
+python scripts/plot_results.py signal-bands --config cfg.yaml --posterior posteriors/posterior_round4.pkl
+```
+
+`corner` overlays the SBI and MCMC posteriors (`--compare-mcmc`);
+`loss-curves` plots per-round training/validation losses straight out of a
+pickled `inference_round*.pkl` checkpoint's `.summary` (no TensorBoard
+parsing needed); `signal-bands` is the reconstructed-signal-and-noise figure
+(median/mean + credible-interval bands for both `Omega_GW` and `Omega_noise`,
+overlaid with the PLS curve and the mock observation).
+`--posterior`/`--compare-mcmc`/`--checkpoint` paths resolve relative to
+`outputs/<run_name>/`.
+
+## Notebook
+
+[`notebooks/Plot_signal_slider.ipynb`](notebooks/Plot_signal_slider.ipynb) --
+interactive sliders (via `ipywidgets.interact`) for the bubble-envelope
+`Omega_GW` spectrum (overlaid on the PLS curve) and for the simulated
+`log10(Data_AA)`/`log10(Data_TT)` data vectors. The data-vector widget calls
+`Simulator` directly, so it can never numerically diverge from what
+`run_sequential_sbi.py` actually trains on. Requires a Jupyter kernel pointing
+at the Anaconda interpreter above with `sbi1opht` + `ipywidgets` installed,
+e.g.:
+
+```bash
+/sw/arch/.../Anaconda3/2024.06-1/bin/python3.12 -m ipykernel install --user --name sbi1opht --display-name "Python (sbi1opht)"
+```
+
+## SLURM jobs
+
+`jobs/` has one template per script (GPU partition for the two
+`Simulator`-driven, GPU-batched workflows; CPU-only `rome` for the
+`nautilus`-based MCMC cross-check). Each documents its own usage/argument
+forwarding at the top -- e.g.:
+
+```bash
+sbatch jobs/submit_sequential_sbi.sh config/my_run.yaml --resume-from-round 3
+sbatch jobs/submit_generate_simulations.sh config/my_run.yaml -- --n-simulations 20000 --label eval_set
+sbatch jobs/submit_mcmc.sh config/my_run.yaml --n-live 3000
+```
+
+Adjust `--partition`/`--time`/`--cpus-per-task`/`--account` for your
+allocation as needed -- these are generic starting points, not tuned to any
+specific account.
