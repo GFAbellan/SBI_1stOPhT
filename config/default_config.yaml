@@ -7,7 +7,7 @@
 # config is written to `outputs/<run_name>/config_used.yaml` by every run, so
 # results stay reproducible even if you later edit this file.
 
-run_name: "bubble_env_WIDE_1000binsNonUnif"   # namespaces outputs/<run_name>/...
+run_name: "bubble_env_WIDE_binNonUnif_200epoch_moreSims"   # namespaces outputs/<run_name>/...
 
 # Which 1stOPhT signal template to fit. Must be a name registered
 # in sbi1opht.templates.TEMPLATE_REGISTRY -- "bubble_envelope" is the only one
@@ -69,15 +69,15 @@ storage:
 
 # Sequential-SNPE details.
 training:
-  num_rounds: 5
+  num_rounds: 4
   # One entry per round, or a single number repeated for every round
   # (resolved + length-checked by config.load_config). Round 0 simulates from
   # the prior; every later round simulates from posterior.set_default_x(x_o)
   # -- concentrating budget on the actual observation's posterior mass.
-  num_simulations_per_round: [20000, 10000, 10000, 10000, 10000]
+  num_simulations_per_round: [50000, 50000, 50000, 50000]
   learning_rate: 1.0e-4
   validation_fraction: 0.2
-  max_num_epochs: 100
+  max_num_epochs: 200
   training_batch_size: 256
   show_train_summary: true
   density_estimator: {model_type: "nsf", hidden_features: 64, num_transforms: 3}
@@ -93,7 +93,7 @@ progress:
 plotting:
   pls_file: "plis_LISA_new_noise.dat"
   corner_backend: "getdist"
-  n_posterior_samples: 50000
+  n_posterior_samples: 100000
   reconstructed_signal:
     n_theta_draws: 5000
     central_statistic: "median"   # "median" (coherent with percentile CIs) or "mean"
