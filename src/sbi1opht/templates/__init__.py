@@ -6,7 +6,7 @@ Importing this package registers every built-in template so that
 `import` line below -- `prior.py`, `simulator.py`, the scripts, and
 `plot_results.py` need no changes (see `base.py` for why).
 """
-from . import bubbles  # noqa: F401  (registers "bubble_envelope")
+from . import bubbles, broken_power_law  # noqa: F401  (registers "bubble_envelope", "broken_power_law")
 from .base import SignalTemplate, TEMPLATE_REGISTRY, get_template, register_template
 
 __all__ = [
