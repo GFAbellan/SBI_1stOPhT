@@ -216,8 +216,12 @@ def plot_loss_curves(summary: dict, *, rounds: Optional[Sequence[int]] = None, o
     color per round, solid for training and dashed for validation.
     """
     epochs_trained = summary["epochs_trained"]
-    train_loss = -np.asarray(summary["training_log_probs"])
-    val_loss = -np.asarray(summary["validation_log_probs"])
+    try:
+        train_loss = np.asarray(summary["training_loss"])
+        val_loss = np.asarray(summary["validation_loss"])
+    except KeyError:
+        train_loss = -np.asarray(summary["training_log_probs"])
+        val_loss = -np.asarray(summary["validation_log_probs"])
     starts = np.cumsum([0, *epochs_trained[:-1]])
 
     if rounds is None:
