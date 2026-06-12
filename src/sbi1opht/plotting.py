@@ -285,10 +285,13 @@ def plot_signal_noise_bands(
             f"Unknown central_statistic {central_statistic!r}; expected one of {sorted(_CENTRAL_STATISTICS)}"
         ) from None
 
-    f_t = torch.as_tensor(f, dtype=torch.float32)
+    # float64: `Omega_noiseh2_AA`'s intermediate terms underflow to exactly 0 in
+    # float32 over a band of mid-range frequencies (same subnormal-underflow
+    # issue `simulator.py`'s module docstring documents for the simulator).
+    f_t = torch.as_tensor(f, dtype=torch.float64)
     n_sig = len(template.param_names)
 
-    theta_fid = torch.as_tensor(fiducial_theta, dtype=torch.float32).reshape(1, -1)
+    theta_fid = torch.as_tensor(fiducial_theta, dtype=torch.float64).reshape(1, -1)
     Omega_gw_fid = template.omega_gw(f_t, theta_fid[:, :n_sig]).squeeze(0).numpy()
     Omega_noise_fid = (
         noise.Omega_noiseh2_AA(
@@ -303,7 +306,7 @@ def plot_signal_noise_bands(
     if samples.shape[0] > n_theta_draws:
         idx = np.random.default_rng(0).choice(samples.shape[0], size=n_theta_draws, replace=False)
         samples = samples[idx]
-    theta = torch.as_tensor(samples, dtype=torch.float32)
+    theta = torch.as_tensor(samples, dtype=torch.float64)
 
     Omega_gw_draws = template.omega_gw(f_t, theta[:, :n_sig]).numpy()
     Omega_noise_draws = noise.Omega_noiseh2_AA(
@@ -328,7 +331,7 @@ def plot_signal_noise_bands(
     ax.set_xlim(f_np[0], f_np[-1])
     ax.set_xlabel(r"$f / \mathrm{Hz}$")
     ax.set_ylabel(r"$h^2 \Omega$")
-    ax.legend(loc="lower right", fontsize=11)
+    ax.legend(loc="upper center", fontsize=11)
     if out_path is not None:
         fig.savefig(out_path)
     return fig

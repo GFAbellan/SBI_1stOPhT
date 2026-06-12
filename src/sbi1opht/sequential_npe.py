@@ -256,6 +256,15 @@ def run_sequential_snpe(
         with open(posterior_dir / f"inference_round{k}.pkl", "wb") as fh:
             pickle.dump(inference, fh)
 
+        # `inference_round{k}.pkl` carries every (theta, x) pair simulated so
+        # far (sbi's atomic-loss correction needs the full history), growing by
+        # one round's worth of x-vectors every round. --resume-from-round only
+        # ever needs the immediately-preceding round's checkpoint, and
+        # inference.summary (for loss curves) is cumulative, so the previous
+        # round's copy is now redundant.
+        if k > 0:
+            (posterior_dir / f"inference_round{k - 1}.pkl").unlink(missing_ok=True)
+
     return posterior
 
 
