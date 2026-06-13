@@ -352,8 +352,8 @@ def _plot_reconstruction_band(
     inset's `alpha=0.4` (68%) over `alpha=0.2` (95%) look, generalized to an
     arbitrary number/choice of `credible_intervals`.
     """
-    ax.loglog(f, fiducial_curve, color=fiducial_color, ls=":", lw=1.5, label=f"{label_stub} (fiducial)")
     ax.loglog(f, central_fn(draws), color=band_color, label=f"{label_stub} (reconstructed, {central_statistic})")
+    ax.loglog(f, fiducial_curve, color=fiducial_color, ls=":", lw=1.5, label=f"{label_stub} (fiducial)")
 
     intervals_widest_first = sorted(credible_intervals, reverse=True)
     alphas = np.linspace(0.15, 0.4, len(intervals_widest_first))
