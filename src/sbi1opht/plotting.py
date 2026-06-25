@@ -50,6 +50,7 @@ def apply_paper_style() -> None:
         rc("text", usetex=True)
         rc("font", family="serif", serif=["cmr10"])
         plt.rcParams["text.latex.preamble"] = r"\usepackage{amsmath}"
+        plt.rcParams["axes.formatter.use_mathtext"] = True
         fig, ax = plt.subplots()
         ax.set_xlabel(r"$\log_{10} \alpha$")
         fig.canvas.draw()
