@@ -106,11 +106,24 @@ def _cmd_corner(args):
             "weights": np.exp(log_w), "color": "green",
         })
 
+    plot_limits = None
+    if args.plot_range:
+        valid = set(names)
+        plot_limits = {}
+        for param, lo, hi in args.plot_range:
+            if param not in valid:
+                raise SystemExit(
+                    f"--plot-range: unknown parameter {param!r}. "
+                    f"Valid names: {sorted(valid)}"
+                )
+            plot_limits[param] = (float(lo), float(hi))
+
     out_path = _out_path(run_dir, args.out_name, "corner.pdf")
     plotting.make_corner_plot(
         sample_sets,
         names=names, labels=labels,
         ranges=prior_ranges(config, template),
+        plot_limits=plot_limits,
         fiducials=fiducials,
         out_path=out_path,
     )
@@ -175,6 +188,14 @@ def main():
     p_corner.add_argument("--compare-mcmc", default=None, help="run_mcmc.py's nautilus_samples.npz to overlay, relative to outputs/<run_name>/ unless absolute")
     p_corner.add_argument("--n-samples", type=int, default=None, help="Posterior draws (default: config.plotting.n_posterior_samples)")
     p_corner.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: corner.pdf)")
+    p_corner.add_argument(
+        "--plot-range", nargs=3, metavar=("PARAM", "LOW", "HIGH"), action="append", default=None,
+        help=(
+            "Override the axis display range for one parameter: PARAM LOW HIGH "
+            "(e.g. --plot-range log10_T 1.8 2.2). Repeatable. Does not affect "
+            "the KDE prior-support bounds passed to MCSamples."
+        ),
+    )
     p_corner.set_defaults(func=_cmd_corner)
 
     p_loss = subparsers.add_parser("loss-curves", help="Per-round training/validation loss curves")

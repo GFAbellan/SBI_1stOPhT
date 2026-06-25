@@ -124,6 +124,7 @@ def make_corner_plot(
     names: Sequence[str],
     labels: Sequence[str],
     ranges: Sequence[tuple[Optional[float], Optional[float]]],
+    plot_limits: Optional[dict[str, tuple[float, float]]] = None,
     fiducials: Optional[Sequence[float]] = None,
     legend_loc=(0.6, 0.8),
     out_path: Optional[Path] = None,
@@ -143,6 +144,12 @@ def make_corner_plot(
     then `["P", "A"]`) -- driven generically by `template.param_names`/
     `.param_labels` plus the fixed noise-parameter pair, so a new template
     needs no changes here.
+
+    `plot_limits`: optional `{param_name: (lo, hi)}` overriding the axis
+    display bounds for individual parameters. Only affects the axis range
+    shown in the plot (`triangle_plot`'s `param_limits`); `MCSamples(ranges=)`
+    always receives the prior-support bounds from `ranges` unchanged, so the
+    KDE estimation is never distorted by a zoomed display window.
     """
     g = plots.get_subplot_plotter()
     g.settings.legend_fontsize = 22
@@ -168,6 +175,8 @@ def make_corner_plot(
     for idx, (name, r) in enumerate(zip(names, ranges)):
         if r[0] is None and r[1] is None:
             param_limits[name] = _weighted_credible_range(sample_sets, idx)
+    if plot_limits:
+        param_limits.update(plot_limits)
     g.triangle_plot(
         mc_samples,
         legend_labels=[s["label"] for s in sample_sets],
