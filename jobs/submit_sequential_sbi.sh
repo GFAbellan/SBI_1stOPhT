@@ -48,6 +48,6 @@ cd "$REPO"
 # checkpointed posteriors/{inference,posterior}_round<k>.pkl after every
 # completed round -- resubmit with the SAME run_name and:
 #   sbatch submit_sequential_sbi.sh "$CONFIG" --resume-from-round <k>
-"$PYTHON" -u "$REPO/scripts/run_sequential_sbi.py" --config "$CONFIG" "$@" | tr '\r' '\n'
+"$PYTHON" -u "$REPO/scripts/run_sequential_sbi.py" --config "$CONFIG" "$@" | stdbuf -oL tr '\r' '\n'
 
 echo "========= Job finished at $(date) ========="

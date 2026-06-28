@@ -41,6 +41,6 @@ cd "$REPO"
 # (and caches under outputs/<run_name>/mock_observation.h5) the shared mock
 # observation if `run_sequential_sbi.py` hasn't already, so this can run first,
 # concurrently, or after with identical results either way.
-"$PYTHON" -u "$REPO/scripts/run_mcmc.py" --config "$CONFIG" "$@" | tr '\r' '\n'
+"$PYTHON" -u "$REPO/scripts/run_mcmc.py" --config "$CONFIG" "$@" | stdbuf -oL tr '\r' '\n'
 
 echo "========= Job finished at $(date) ========="

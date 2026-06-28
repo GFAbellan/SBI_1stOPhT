@@ -74,16 +74,25 @@ def build_embedding_net(config, data_dim: int) -> nn.Module:
     options `train.py` tried and commented out (`nn.Linear(7940, 64)`,
     `nn.Sequential(nn.Linear(7940, 128), nn.ReLU(), nn.Linear(128, 64))`, a
     CNN embedding, ...) before settling on the normalizer -- a literal port
-    would have silently dropped that exploration record.
+    would have silently dropped that exploration record. `"linear"`/`"mlp"`
+    prepend the same `OnlineNormalizer` z-scoring (its benefits -- see its
+    docstring -- aren't specific to the otherwise-identity "online_normalizer"
+    option), then apply the linear layer / MLP on top of the normalized input.
     """
     spec = config.training.embedding_net
     kind = spec.type
     if kind == "online_normalizer":
         return nn.Sequential(OnlineNormalizer(shape=(data_dim,), use_average_std=spec.use_average_std))
     if kind == "linear":
-        return nn.Linear(data_dim, spec.output_dim)
+        return nn.Sequential(
+            OnlineNormalizer(shape=(data_dim,), use_average_std=spec.use_average_std),
+            nn.Linear(data_dim, spec.output_dim),
+        )
     if kind == "mlp":
-        return nn.Sequential(nn.Linear(data_dim, 128), nn.ReLU(), nn.Linear(128, spec.output_dim))
+        return nn.Sequential(
+            OnlineNormalizer(shape=(data_dim,), use_average_std=spec.use_average_std),
+            nn.Linear(data_dim, 128), nn.ReLU(), nn.Linear(128, spec.output_dim),
+        )
     if kind == "identity":
         return nn.Identity()
     raise ValueError(

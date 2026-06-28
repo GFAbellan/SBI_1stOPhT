@@ -1,9 +1,11 @@
 #!/usr/bin/env python
-"""All posterior plotting -- three subcommands sharing config/template/posterior loading.
+"""All posterior plotting -- subcommands sharing config/template/posterior loading.
 
-    plot_results.py corner       --config cfg.yaml --posterior posteriors/posterior_round4.pkl [--compare-mcmc mcmc/nautilus_samples.npz] [--n-samples 50000]
-    plot_results.py loss-curves  --config cfg.yaml [--checkpoint posteriors/inference_round4.pkl] [--round 4]
-    plot_results.py signal-bands --config cfg.yaml --posterior posteriors/posterior_round4.pkl
+    plot_results.py corner        --config cfg.yaml --posterior posteriors/posterior_round4.pkl [--compare-mcmc mcmc/nautilus_samples.npz] [--n-samples 50000]
+    plot_results.py corner-rounds --config cfg.yaml [--rounds 0 1 2 3] [--n-samples 50000]
+    plot_results.py loss-curves   --config cfg.yaml [--checkpoint posteriors/inference_round4.pkl] [--round 4]
+    plot_results.py signal-bands  --config cfg.yaml --posterior posteriors/posterior_round4.pkl
+    plot_results.py coverage      --config cfg.yaml [--round 4] [--n-sims 500] [--n-posterior-samples 1000]
 
 `corner` draws `posterior.sample((N,), x=x_o)`, builds a `getdist` triangle
 plot via `plotting.make_corner_plot` -- generically over
@@ -11,12 +13,21 @@ plot via `plotting.make_corner_plot` -- generically over
 parameters -- with an optional `--compare-mcmc` overlay of a `run_mcmc.py`
 `nautilus_samples.npz` (both posteriors target the *same* shared mock
 observation, see `simulator.generate_or_load_mock_observation`, so the
-overlay is an apples-to-apples comparison). `loss-curves` reads
+overlay is an apples-to-apples comparison). `corner-rounds` instead overlays
+the SBI posteriors from multiple `posterior_round{k}.pkl` checkpoints of the
+*same* run (default: every round), one color per round, with no MCMC --
+useful for visualizing how the posterior contracts round-over-round.
+`loss-curves` reads
 `inference.summary` straight out of a pickled `inference_round*.pkl`
 checkpoint (see `plotting.plot_loss_curves`'s docstring for why
 this needs no TensorBoard parsing). `signal-bands` is the standalone
 reconstructed-signal-and-noise figure (see
-`plotting.plot_signal_noise_bands`).
+`plotting.plot_signal_noise_bands`). `coverage` runs a simulation-based-
+calibration test (`sbi.analysis.run_sbc`) against `--n-sims` fresh
+`(theta, x)` pairs drawn from `--round`'s own training proposal (the prior
+for round 0; `posterior_{round-1}.set_default_x(x_o)` for any later round --
+*not* the bare prior, see `_cmd_coverage`'s comment for why) and plots one
+z-z/coverage panel per parameter (see `plotting.plot_coverage`'s docstring).
 
 `--posterior`/`--compare-mcmc`/`--checkpoint` paths resolve relative to
 `outputs/<run_name>/` (so e.g. `--posterior posteriors/posterior_round4.pkl`
@@ -24,8 +35,8 @@ is enough); absolute paths are used as-is. Figures are written to
 `outputs/<run_name>/plots/`.
 
 Usage (cluster-launchable, no interactive prompts) -- see the subcommand
-lines above; all three additionally accept `--out-name <filename.pdf>` to
-override the default output filename.
+lines above; every subcommand additionally accepts `--out-name <filename.pdf>`
+to override the default output filename.
 """
 from __future__ import annotations
 
@@ -33,12 +44,14 @@ import argparse
 import pickle
 from pathlib import Path
 
+import matplotlib.pyplot as plt
 import numpy as np
+from sbi.analysis import run_sbc
 
 from sbi1opht import config as config_mod
 from sbi1opht import paths, plotting
 from sbi1opht.frequency_grid import get_frequency_grid
-from sbi1opht.prior import prior_param_names, prior_ranges
+from sbi1opht.prior import build_prior, prior_param_names, prior_ranges
 from sbi1opht.sequential_npe import load_inference_checkpoint
 from sbi1opht.simulator import Simulator, generate_or_load_mock_observation, resolve_device
 from sbi1opht.templates import get_template
@@ -117,6 +130,37 @@ def _cmd_corner(args):
     print(f"wrote {out_path}")
 
 
+def _cmd_corner_rounds(args):
+    config, template, grid, simulator, run_dir = _shared_setup(args)
+    names, labels = _names_and_labels(template)
+
+    x_o, theta_fiducial = generate_or_load_mock_observation(config, simulator, template)
+    fiducials = theta_fiducial.detach().cpu().numpy().reshape(-1).tolist()
+
+    rounds = args.rounds if args.rounds is not None else list(range(config.training.num_rounds))
+    n_samples = args.n_samples if args.n_samples is not None else config.plotting.n_posterior_samples
+
+    cmap = plt.get_cmap("viridis")
+    sample_sets = []
+    for k in rounds:
+        posterior_path = run_dir / "posteriors" / f"posterior_round{k}.pkl"
+        posterior = _load_posterior(posterior_path)
+        print(f"--- drawing {n_samples} samples from {posterior_path} (x = x_o) ---")
+        samples = posterior.sample((n_samples,), x=x_o).detach().cpu().numpy()
+        color = cmap(k / max(len(rounds) - 1, 1))
+        sample_sets.append({"label": f"round {k}", "samples": samples, "color": color})
+
+    out_path = _out_path(run_dir, args.out_name, "corner_rounds.pdf")
+    plotting.make_corner_plot(
+        sample_sets,
+        names=names, labels=labels,
+        ranges=prior_ranges(config, template),
+        fiducials=fiducials,
+        out_path=out_path,
+    )
+    print(f"wrote {out_path}")
+
+
 def _cmd_loss_curves(args):
     config, template, grid, simulator, run_dir = _shared_setup(args)
 
@@ -165,6 +209,59 @@ def _cmd_signal_bands(args):
     print(f"wrote {out_path}")
 
 
+def _cmd_coverage(args):
+    config, template, grid, simulator, run_dir = _shared_setup(args)
+    names, labels = _names_and_labels(template)
+
+    round_idx = args.round if args.round is not None else config.training.num_rounds - 1
+    posterior_path = run_dir / "posteriors" / f"posterior_round{round_idx}.pkl"
+    posterior = _load_posterior(posterior_path)
+
+    # Calibration (theta, x) pairs must be drawn from round `round_idx`'s own
+    # training proposal, not the bare prior: round 0 trains on prior draws,
+    # but every later round trains on `posterior_{k-1}.set_default_x(x_o)`
+    # (see `sequential_npe.run_sequential_snpe`) -- i.e. theta concentrated
+    # near the actual observation. SNPE_C's atomic loss makes the trained
+    # posterior asymptotically correct *under the original prior* regardless
+    # of proposal, but the network is only ever exercised on x's drawn from
+    # that proposal; querying it at x's from the full prior (far outside that
+    # support, for round >= 1) drives its rejection-sampler acceptance rate to
+    # ~0% and the flow's rational-quadratic spline NaNs out. The proposal-
+    # matched draws below are this run's only numerically valid calibration
+    # set for round >= 1 -- a *local* coverage test around x_o, which is also
+    # the practically relevant one (it is the only region the trained
+    # posterior is ever actually queried at downstream).
+    if round_idx == 0:
+        proposal = build_prior(config, template, device=simulator.device)
+        proposal_desc = "the prior"
+    else:
+        x_o, _ = generate_or_load_mock_observation(config, simulator, template)
+        prev_posterior = _load_posterior(run_dir / "posteriors" / f"posterior_round{round_idx - 1}.pkl")
+        proposal = prev_posterior.set_default_x(x_o)
+        proposal_desc = f"round {round_idx - 1}'s x_o-focused proposal"
+
+    print(f"--- simulating {args.n_sims} fresh (theta, x) calibration pairs from {proposal_desc} ---")
+    theta_cal = proposal.sample((args.n_sims,))
+    x_cal = simulator(theta_cal)
+
+    print(
+        f"--- running SBC against {posterior_path} "
+        f"({args.n_posterior_samples} posterior samples/trial) ---"
+    )
+    ranks, _ = run_sbc(
+        theta_cal, x_cal, posterior,
+        num_posterior_samples=args.n_posterior_samples,
+        show_progress_bar=True,
+    )
+
+    out_path = _out_path(run_dir, args.out_name, "coverage.pdf")
+    plotting.plot_coverage(
+        ranks.detach().cpu().numpy(), args.n_posterior_samples,
+        names=names, labels=labels, out_path=out_path,
+    )
+    print(f"wrote {out_path}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -176,6 +273,13 @@ def main():
     p_corner.add_argument("--n-samples", type=int, default=None, help="Posterior draws (default: config.plotting.n_posterior_samples)")
     p_corner.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: corner.pdf)")
     p_corner.set_defaults(func=_cmd_corner)
+
+    p_corner_rounds = subparsers.add_parser("corner-rounds", help="Corner plot overlaying SBI posteriors from multiple rounds (no MCMC)")
+    p_corner_rounds.add_argument("--config", required=True, help="Path to a YAML config (see config/default_config.yaml)")
+    p_corner_rounds.add_argument("--rounds", type=int, nargs="+", default=None, help="Round indices to overlay (default: every round, 0..num_rounds-1)")
+    p_corner_rounds.add_argument("--n-samples", type=int, default=None, help="Posterior draws per round (default: config.plotting.n_posterior_samples)")
+    p_corner_rounds.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: corner_rounds.pdf)")
+    p_corner_rounds.set_defaults(func=_cmd_corner_rounds)
 
     p_loss = subparsers.add_parser("loss-curves", help="Per-round training/validation loss curves")
     p_loss.add_argument("--config", required=True, help="Path to a YAML config (see config/default_config.yaml)")
@@ -189,6 +293,14 @@ def main():
     p_bands.add_argument("--posterior", required=True, help="posterior_round*.pkl, relative to outputs/<run_name>/ unless absolute")
     p_bands.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: signal_noise_bands.pdf)")
     p_bands.set_defaults(func=_cmd_signal_bands)
+
+    p_coverage = subparsers.add_parser("coverage", help="Simulation-based-calibration coverage (z-z) plot, one panel per parameter")
+    p_coverage.add_argument("--config", required=True, help="Path to a YAML config (see config/default_config.yaml)")
+    p_coverage.add_argument("--round", type=int, default=None, help="Round whose posterior to test (default: the final round)")
+    p_coverage.add_argument("--n-sims", type=int, default=500, help="Fresh prior-drawn calibration (theta, x) pairs (default: 500)")
+    p_coverage.add_argument("--n-posterior-samples", type=int, default=1000, help="Posterior samples drawn per calibration trial for ranking (default: 1000)")
+    p_coverage.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: coverage.pdf)")
+    p_coverage.set_defaults(func=_cmd_coverage)
 
     args = parser.parse_args()
     args.func(args)

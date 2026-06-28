@@ -23,6 +23,7 @@ import numpy as np
 import torch
 from getdist import MCSamples, plots
 from matplotlib import rc
+from scipy import stats
 
 from . import constants, noise
 
@@ -348,7 +349,6 @@ def _plot_reconstruction_band(
     inset's `alpha=0.4` (68%) over `alpha=0.2` (95%) look, generalized to an
     arbitrary number/choice of `credible_intervals`.
     """
-    ax.loglog(f, fiducial_curve, color=fiducial_color, ls=":", lw=1.5, label=f"{label_stub} (fiducial)")
     ax.loglog(f, central_fn(draws), color=band_color, label=f"{label_stub} (reconstructed, {central_statistic})")
 
     intervals_widest_first = sorted(credible_intervals, reverse=True)
@@ -357,3 +357,152 @@ def _plot_reconstruction_band(
         lower = np.percentile(draws, 100 * (1 - ci) / 2, axis=0)
         upper = np.percentile(draws, 100 * (1 + ci) / 2, axis=0)
         ax.fill_between(f, lower, upper, alpha=float(alpha), color=band_color)
+
+    # Plotted last so the fiducial (truth) curve renders on top of the
+    # reconstructed central curve and CI fills, not hidden behind them.
+    ax.loglog(f, fiducial_curve, color=fiducial_color, ls=":", lw=1.5, label=f"{label_stub} (fiducial)")
+
+
+def compute_coverage(
+    ranks: np.ndarray, num_posterior_samples: int, levels: np.ndarray, *, band_level: float = 0.6827,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Empirical coverage + Jeffreys band, per parameter, over a grid of nominal credible `levels`.
+
+    `ranks`: `(N, n_params)` int array from `sbi.analysis.run_sbc(..., reduce_fns="marginals")`
+    -- the count of posterior samples below the true `theta` value, per 1D
+    marginal, for each of `N` calibration (theta, x) trials drawn from the
+    prior. Dividing by `num_posterior_samples` gives the probability-integral-
+    transform (PIT) value in `[0, 1]`: uniform iff the posterior is calibrated
+    (Talts et al. 2018, the same statistic underlying the "coverage test"
+    z-z/percentile-percentile plots of arXiv:2309.08430 Appendix C and
+    arXiv:2403.14750 Appendix B).
+
+    For each nominal credible level `z` in `levels`, the empirical coverage
+    `EC(z)` is the fraction of trials whose PIT falls inside the central
+    `[(1-z)/2, (1+z)/2]` interval -- i.e. whether that trial's z-credible
+    region would have contained the true value. `EC(z) == z` for every `z`
+    means perfect calibration; `EC > z` is conservative (intervals too wide),
+    `EC < z` is overconfident (intervals too narrow).
+
+    The Jeffreys band follows arXiv:2111.08030's footnote 8 (the methodology
+    arXiv:2403.14750 Appendix B cites): with `N` trials, the number covered
+    at a given level is Binomial(N, EC(z)), and the Jeffreys interval -- the
+    `band_level`-central interval of the Beta(N - k + 1/2, k + 1/2) posterior
+    under Jeffreys' prior, `k` here the number of *uncovered* trials -- gives
+    a well-behaved (non-degenerate at k=0 or k=N) confidence interval on that
+    binomial proportion. Equivalently (our `k` below counts *covered*
+    trials): Beta(k + 1/2, N - k + 1/2). `band_level=0.6827` (1-sigma)
+    matches that footnote's "68.27% central interval" default. Same
+    convention (and the k=0/k=N edge-case clipping below) as `swyft`'s
+    `plot.mass._get_jefferys_interval` (a TMNRE package, cross-checked as a
+    second reference implementation of the same Brown-Cai-DasGupta interval).
+    """
+    pit = ranks / num_posterior_samples
+    n = pit.shape[0]
+    lo_q, hi_q = (1.0 - band_level) / 2.0, (1.0 + band_level) / 2.0
+    empirical = np.empty((len(levels), pit.shape[1]))
+    lower = np.empty_like(empirical)
+    upper = np.empty_like(empirical)
+    for i, level in enumerate(levels):
+        lo, hi = 0.5 - level / 2, 0.5 + level / 2
+        k = ((pit >= lo) & (pit <= hi)).sum(axis=0)
+        empirical[i] = k / n
+        lower[i] = np.where(k > 0, stats.beta.ppf(lo_q, k + 0.5, n - k + 0.5), 0.0)
+        upper[i] = np.where(k < n, stats.beta.ppf(hi_q, k + 0.5, n - k + 0.5), 1.0)
+    return empirical, lower, upper
+
+
+def _prob_to_z(p: np.ndarray) -> np.ndarray:
+    """Two-sided Gaussian credible-mass `p` -> its `z_p` score: `p = erf(z_p / sqrt(2))`.
+
+    The inverse of arXiv:2403.14750 Appendix B's defining relation
+    `p/100 = (1/sqrt(2*pi)) int_{-z_p}^{z_p} exp(-z^2/2) dz` -- i.e.
+    `z_p = Phi^{-1}((1+p)/2)`, chosen so `z_p = (1, 2, 3)` land exactly on the
+    usual `(1, 2, 3)sigma` credible masses `p = (0.6827, 0.9545, 0.9973)`.
+    """
+    return stats.norm.ppf((1.0 + p) / 2.0)
+
+
+def plot_coverage(
+    ranks: np.ndarray,
+    num_posterior_samples: int,
+    *,
+    names: Sequence[str],
+    labels: Sequence[str],
+    z_max: float = 3.5,
+    n_levels: int = 201,
+    out_path: Optional[Path] = None,
+):
+    """One z-z panel per parameter: nominal credibility vs. empirical coverage, both in `z_p` units.
+
+    `ranks`: `(N, n_params)`, see `compute_coverage`. A bare probability-
+    probability plot (nominal/empirical credible level in `[0, 1]`) crowds
+    the diagnostically important 2/3-sigma region into the last percent of
+    the axis; re-expressing both axes via `_prob_to_z` (arXiv:2403.14750
+    Appendix B's `z_p`) spreads it out instead, with `z_p = (1, 2, 3)`
+    landing exactly at the usual sigma levels.
+
+    Each panel shows the diagonal calibration reference (green dashed), the
+    1-sigma (68.27%) Jeffreys band (gray fill, also reexpressed in `z_p`,
+    see `compute_coverage`), and the empirical-coverage curve (black solid).
+    Red dotted "staircase" guides at
+    nominal `z_p = (1, 2, 3)` -- vertical to the curve, then horizontal to the
+    y-axis -- are annotated with the actual nominal/empirical percentages,
+    mirroring that appendix's Fig. 7. `N` calibration trials bound how close
+    to `1` a measurable coverage probability can get (need `k = N` of `N`
+    trials covered to even report `1`); values are clipped to
+    `[0.5/N, 1 - 0.5/N]` before the `z_p` transform so a perfectly-covered
+    high credible level reads as a large finite `z_p` (matching this
+    plot's natural saturation near `z_max`) rather than diverging.
+    """
+    z_grid = np.linspace(1e-6, z_max, n_levels)
+    nominal_p = 2 * stats.norm.cdf(z_grid) - 1
+    empirical_p, lower_p, upper_p = compute_coverage(ranks, num_posterior_samples, nominal_p)
+
+    n_trials = ranks.shape[0]
+    eps = 0.5 / n_trials
+    clip = lambda p: np.clip(p, eps, 1 - eps)
+    empirical_z, lower_z, upper_z = _prob_to_z(clip(empirical_p)), _prob_to_z(clip(lower_p)), _prob_to_z(clip(upper_p))
+
+    sigma_ticks = np.array([1, 2, 3])
+    sigma_probs = 2 * stats.norm.cdf(sigma_ticks) - 1  # (0.6827, 0.9545, 0.9973)
+
+    n_params = ranks.shape[1]
+    label_fontsize = plt.rcParams["axes.labelsize"]
+    annotation_fontsize = 0.72 * label_fontsize
+    y_max = 4.0
+    fig, axes = plt.subplots(1, n_params, figsize=(3.2 * n_params, 4.6), sharey=True, squeeze=False)
+    axes = axes[0]
+    for j, ax in enumerate(axes):
+        ax.fill_between(z_grid, lower_z[:, j], upper_z[:, j], color="gray", alpha=0.3)
+        ax.plot([0, z_max], [0, z_max], color="green", ls="--", lw=1.5)
+        ax.plot(z_grid, empirical_z[:, j], color="black", lw=1.5)
+
+        for sigma, nominal_prob in zip(sigma_ticks, sigma_probs):
+            idx = np.searchsorted(z_grid, sigma)
+            ec_z = empirical_z[idx, j]
+            empirical_prob = 2 * stats.norm.cdf(ec_z) - 1
+            ax.plot([sigma, sigma, 0], [0, ec_z, ec_z], color="red", ls=":", lw=1.5)
+            # Vertical (rotated) text follows the vertical guide line (nominal, fixed
+            # per sigma level); horizontal text follows the horizontal one (empirical,
+            # data-dependent) -- mirroring arXiv:2111.08030 Fig. 6's "vertical
+            # numbers"/"horizontal numbers" convention.
+            ax.annotate(
+                f"{100 * nominal_prob:.2f}", xy=(sigma, 0), xytext=(1, 12), textcoords="offset points",
+                rotation=-90, ha="left", va="bottom", fontsize=annotation_fontsize, color="black",
+            )
+            ax.annotate(
+                f"{100 * empirical_prob:.2f}", xy=(0, ec_z), xytext=(8, 1), textcoords="offset points",
+                ha="left", va="bottom", fontsize=annotation_fontsize, color="black",
+            )
+        ax.set_xlim(0, z_max)
+        ax.set_ylim(0, y_max)
+        ax.set_xlabel(r"nominal credibility ($z_p$)")
+        ax.set_title(f"${labels[j]}$")
+        if j > 0:
+            ax.tick_params(labelleft=False)
+    axes[0].set_ylabel(r"empirical coverage ($z_p$)")
+    fig.subplots_adjust(left=0.07, right=0.99, bottom=0.13, top=0.86, wspace=0.05)
+    if out_path is not None:
+        fig.savefig(out_path)
+    return fig
