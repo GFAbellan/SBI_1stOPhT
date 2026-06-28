@@ -109,13 +109,17 @@ python scripts/run_mcmc.py --config config/default_config.yaml [--n-live 2000]
 writing to `outputs/<run_name>/plots/`:
 
 ```bash
-python scripts/plot_results.py corner       --config cfg.yaml --posterior posteriors/posterior_round4.pkl [--compare-mcmc mcmc/nautilus_samples.npz]
-python scripts/plot_results.py loss-curves  --config cfg.yaml [--checkpoint posteriors/inference_round4.pkl]
-python scripts/plot_results.py signal-bands --config cfg.yaml --posterior posteriors/posterior_round4.pkl
-python scripts/plot_results.py coverage     --config cfg.yaml [--round 4] [--n-sims 500] [--n-posterior-samples 1000]
+python scripts/plot_results.py corner        --config cfg.yaml --posterior posteriors/posterior_round4.pkl [--compare-mcmc mcmc/nautilus_samples.npz]
+python scripts/plot_results.py corner-rounds --config cfg.yaml [--rounds 0 1 2 3]
+python scripts/plot_results.py loss-curves   --config cfg.yaml [--checkpoint posteriors/inference_round4.pkl]
+python scripts/plot_results.py signal-bands  --config cfg.yaml --posterior posteriors/posterior_round4.pkl
+python scripts/plot_results.py coverage      --config cfg.yaml [--round 4] [--n-sims 500] [--n-posterior-samples 1000]
 ```
 
 `corner` overlays the SBI and MCMC posteriors (`--compare-mcmc`);
+`corner-rounds` instead overlays the SBI posteriors from multiple rounds of
+the *same* run (default: every round), one color per round and no MCMC --
+useful for visualizing how the posterior contracts round-over-round;
 `loss-curves` plots per-round training/validation losses straight out of a
 pickled `inference_round*.pkl` checkpoint's `.summary` (no TensorBoard
 parsing needed); `signal-bands` is the reconstructed-signal-and-noise figure
