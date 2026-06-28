@@ -105,13 +105,14 @@ posterior:
 python scripts/run_mcmc.py --config config/default_config.yaml [--n-live 2000]
 ```
 
-**4. Plotting** -- three subcommands sharing config/template/posterior loading,
+**4. Plotting** -- subcommands sharing config/template/posterior loading,
 writing to `outputs/<run_name>/plots/`:
 
 ```bash
 python scripts/plot_results.py corner       --config cfg.yaml --posterior posteriors/posterior_round4.pkl [--compare-mcmc mcmc/nautilus_samples.npz]
 python scripts/plot_results.py loss-curves  --config cfg.yaml [--checkpoint posteriors/inference_round4.pkl]
 python scripts/plot_results.py signal-bands --config cfg.yaml --posterior posteriors/posterior_round4.pkl
+python scripts/plot_results.py coverage     --config cfg.yaml [--round 4] [--n-sims 500] [--n-posterior-samples 1000]
 ```
 
 `corner` overlays the SBI and MCMC posteriors (`--compare-mcmc`);
@@ -119,7 +120,12 @@ python scripts/plot_results.py signal-bands --config cfg.yaml --posterior poster
 pickled `inference_round*.pkl` checkpoint's `.summary` (no TensorBoard
 parsing needed); `signal-bands` is the reconstructed-signal-and-noise figure
 (median/mean + credible-interval bands for both `Omega_GW` and `Omega_noise`,
-overlaid with the PLS curve and the mock observation).
+overlaid with the PLS curve and the mock observation); `coverage` runs a
+simulation-based-calibration test (`sbi.analysis.run_sbc`) against `--n-sims`
+fresh `(theta, x)` pairs drawn from `--round`'s own training proposal (the
+prior for round 0; `posterior_{round-1}.set_default_x(x_o)` for any later
+round) and plots one z-z/coverage panel per parameter, with a Jeffreys
+credible band.
 `--posterior`/`--compare-mcmc`/`--checkpoint` paths resolve relative to
 `outputs/<run_name>/`.
 
