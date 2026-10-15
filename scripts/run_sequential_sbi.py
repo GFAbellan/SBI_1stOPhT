@@ -6,7 +6,7 @@ drawn from round `(k-1)`'s posterior (`posterior.set_default_x(x_o)`), so
 generation and training cannot be split into independent batch jobs run back
 to back beyond round 0. `sequential_npe.run_sequential_snpe` therefore owns
 the whole loop -- this script just wires together the config-driven pieces
-(`template`/`prior`/`frequency_grid`/`Simulator`/the shared mock observation)
+(`SpectralModel`/`prior`/`frequency_grid`/`Simulator`/the shared mock observation)
 and hands them to it.
 
 Usage (cluster-launchable, no interactive prompts):
@@ -22,10 +22,10 @@ import pickle
 from sbi1opht import config as config_mod
 from sbi1opht import paths
 from sbi1opht.frequency_grid import get_frequency_grid
-from sbi1opht.prior import build_prior, prior_param_names
+from sbi1opht.model import SpectralModel
+from sbi1opht.prior import build_prior
 from sbi1opht.sequential_npe import run_sequential_snpe
 from sbi1opht.simulator import Simulator, generate_or_load_mock_observation, resolve_device
-from sbi1opht.templates import get_template
 
 
 def main():
@@ -39,18 +39,18 @@ def main():
     args = parser.parse_args()
 
     config = config_mod.load_config(args.config)
-    template = get_template(config.template.name)
+    model = SpectralModel.from_config(config)
     grid = get_frequency_grid(config)
     device = resolve_device(config.simulator.device)
-    simulator = Simulator(config, template, grid, device=device)
-    prior = build_prior(config, template, device=device)  # must match SNPE's training device, see build_prior
-    param_names = prior_param_names(template)
+    simulator = Simulator(config, model, grid, device=device)
+    prior = build_prior(config, model, device=device)  # must match SNPE's training device, see build_prior
+    param_names = model.param_names
 
     run_dir = paths.OUTPUTS_DIR / config.run_name
     run_dir.mkdir(parents=True, exist_ok=True)
     config_mod.dump_config(config, run_dir / "config_used.yaml")
 
-    x_o, theta_fiducial = generate_or_load_mock_observation(config, simulator, template)
+    x_o, theta_fiducial = generate_or_load_mock_observation(config, simulator)
     print(f"mock observation: x_o shape {tuple(x_o.shape)} (run {config.run_name!r}, seed {config.mock_observation.seed})")
     print(f"--- sequential SNPE over {param_names}: {config.training.num_rounds} round(s), "
           f"{config.training.num_simulations_per_round} simulations/round ---")
@@ -70,7 +70,7 @@ def main():
         print(f"--- resuming from round {start_round}: reloaded checkpoints from round {checkpoint_round} ---")
 
     posterior = run_sequential_snpe(
-        config, simulator, prior, x_o, template, run_dir,
+        config, simulator, prior, x_o, run_dir,
         start_round=start_round, inference=inference, posterior=posterior,
     )
 

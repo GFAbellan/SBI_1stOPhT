@@ -1,16 +1,16 @@
 #!/usr/bin/env python
-"""All posterior plotting -- subcommands sharing config/template/posterior loading.
+"""All posterior plotting -- subcommands sharing config/model/posterior loading.
 
     plot_results.py corner        --config cfg.yaml --posterior posteriors/posterior_round4.pkl [--compare-mcmc mcmc/nautilus_samples.npz] [--n-samples 50000]
     plot_results.py corner-rounds --config cfg.yaml [--rounds 0 1 2 3] [--n-samples 50000]
     plot_results.py loss-curves   --config cfg.yaml [--checkpoint posteriors/inference_round4.pkl] [--round 4]
-    plot_results.py signal-bands  --config cfg.yaml --posterior posteriors/posterior_round4.pkl
+    plot_results.py signal-bands  --config cfg.yaml [--posterior posteriors/posterior_round4.pkl]
     plot_results.py coverage      --config cfg.yaml [--round 4] [--n-sims 500] [--n-posterior-samples 1000]
 
 `corner` draws `posterior.sample((N,), x=x_o)`, builds a `getdist` triangle
 plot via `plotting.make_corner_plot` -- generically over
-`template.param_names`/`.param_labels` plus the fixed `["P", "A"]` noise
-parameters -- with an optional `--compare-mcmc` overlay of a `run_mcmc.py`
+`SpectralModel.param_names`/`.param_labels` (signal, foreground, then the
+`["P", "A"]` noise parameters) -- with an optional `--compare-mcmc` overlay of a `run_mcmc.py`
 `nautilus_samples.npz` (both posteriors target the *same* shared mock
 observation, see `simulator.generate_or_load_mock_observation`, so the
 overlay is an apples-to-apples comparison). `corner-rounds` instead overlays
@@ -21,8 +21,10 @@ useful for visualizing how the posterior contracts round-over-round.
 `inference.summary` straight out of a pickled `inference_round*.pkl`
 checkpoint (see `plotting.plot_loss_curves`'s docstring for why
 this needs no TensorBoard parsing). `signal-bands` is the standalone
-reconstructed-signal-and-noise figure (see
-`plotting.plot_signal_noise_bands`). `coverage` runs a simulation-based-
+reconstructed signal/foreground/noise figure (see
+`plotting.plot_signal_noise_bands`); without `--posterior` it draws only
+the fiducial (injected) spectra from the config -- a pre-run sanity check
+that needs no trained posterior and simulates nothing. `coverage` runs a simulation-based-
 calibration test (`sbi.analysis.run_sbc`) against `--n-sims` fresh
 `(theta, x)` pairs drawn from `--round`'s own training proposal (the prior
 for round 0; `posterior_{round-1}.set_default_x(x_o)` for any later round --
@@ -51,10 +53,10 @@ from sbi.analysis import run_sbc
 from sbi1opht import config as config_mod
 from sbi1opht import paths, plotting
 from sbi1opht.frequency_grid import get_frequency_grid
-from sbi1opht.prior import build_prior, prior_param_names, prior_ranges
+from sbi1opht.model import SpectralModel
+from sbi1opht.prior import build_prior, prior_ranges
 from sbi1opht.sequential_npe import load_inference_checkpoint
 from sbi1opht.simulator import Simulator, generate_or_load_mock_observation, resolve_device
-from sbi1opht.templates import get_template
 
 
 def _resolve_path(run_dir: Path, path) -> Path:
@@ -68,25 +70,15 @@ def _load_posterior(path):
         return pickle.load(fh)
 
 
-def _names_and_labels(template):
-    """`prior.prior_param_names` order: the template's signal parameters, then the fixed noise pair.
-
-    Labels mirror `Plots_bubbles.ipynb` cell 20's hard-coded `[..., r"$A_p$", r"$A_{\\rm acc}$"]`
-    tail -- generalized by reading the signal-parameter labels off
-    `template.param_labels` (a new template supplies its own).
-    """
-    return [*template.param_names, "P", "A"], [*template.param_labels, r"$A_p$", r"$A_{\rm acc}$"]
-
-
 def _shared_setup(args):
     config = config_mod.load_config(args.config)
-    template = get_template(config.template.name)
+    model = SpectralModel.from_config(config)
     grid = get_frequency_grid(config)
     device = resolve_device(config.simulator.device)
-    simulator = Simulator(config, template, grid, device=device)
+    simulator = Simulator(config, model, grid, device=device)
     run_dir = paths.OUTPUTS_DIR / config.run_name
     plotting.apply_paper_style()
-    return config, template, grid, simulator, run_dir
+    return config, model, grid, simulator, run_dir
 
 
 def _out_path(run_dir: Path, out_name: str, default_name: str) -> Path:
@@ -96,12 +88,12 @@ def _out_path(run_dir: Path, out_name: str, default_name: str) -> Path:
 
 
 def _cmd_corner(args):
-    config, template, grid, simulator, run_dir = _shared_setup(args)
-    names, labels = _names_and_labels(template)
+    config, model, grid, simulator, run_dir = _shared_setup(args)
+    names, labels = model.param_names, model.param_labels
 
     posterior_path = _resolve_path(run_dir, args.posterior)
     posterior = _load_posterior(posterior_path)
-    x_o, theta_fiducial = generate_or_load_mock_observation(config, simulator, template)
+    x_o, theta_fiducial = generate_or_load_mock_observation(config, simulator)
     fiducials = theta_fiducial.detach().cpu().numpy().reshape(-1).tolist()
 
     n_samples = args.n_samples if args.n_samples is not None else config.plotting.n_posterior_samples
@@ -123,7 +115,7 @@ def _cmd_corner(args):
     plotting.make_corner_plot(
         sample_sets,
         names=names, labels=labels,
-        ranges=prior_ranges(config, template),
+        ranges=prior_ranges(config, model),
         fiducials=fiducials,
         out_path=out_path,
     )
@@ -131,10 +123,10 @@ def _cmd_corner(args):
 
 
 def _cmd_corner_rounds(args):
-    config, template, grid, simulator, run_dir = _shared_setup(args)
-    names, labels = _names_and_labels(template)
+    config, model, grid, simulator, run_dir = _shared_setup(args)
+    names, labels = model.param_names, model.param_labels
 
-    x_o, theta_fiducial = generate_or_load_mock_observation(config, simulator, template)
+    x_o, theta_fiducial = generate_or_load_mock_observation(config, simulator)
     fiducials = theta_fiducial.detach().cpu().numpy().reshape(-1).tolist()
 
     rounds = args.rounds if args.rounds is not None else list(range(config.training.num_rounds))
@@ -154,7 +146,7 @@ def _cmd_corner_rounds(args):
     plotting.make_corner_plot(
         sample_sets,
         names=names, labels=labels,
-        ranges=prior_ranges(config, template),
+        ranges=prior_ranges(config, model),
         fiducials=fiducials,
         out_path=out_path,
     )
@@ -162,7 +154,7 @@ def _cmd_corner_rounds(args):
 
 
 def _cmd_loss_curves(args):
-    config, template, grid, simulator, run_dir = _shared_setup(args)
+    config, model, grid, simulator, run_dir = _shared_setup(args)
 
     if args.checkpoint is not None:
         checkpoint_path = _resolve_path(run_dir, args.checkpoint)
@@ -180,24 +172,32 @@ def _cmd_loss_curves(args):
 
 
 def _cmd_signal_bands(args):
-    config, template, grid, simulator, run_dir = _shared_setup(args)
+    config, model, grid, simulator, run_dir = _shared_setup(args)
 
-    posterior_path = _resolve_path(run_dir, args.posterior)
-    posterior = _load_posterior(posterior_path)
-    x_o, theta_fiducial = generate_or_load_mock_observation(config, simulator, template)
-    fiducial_theta = theta_fiducial.detach().cpu().numpy().reshape(-1)
+    if args.posterior is None:
+        # Fiducial-only: the same theta the mock observation is built from, read
+        # straight from the config -- no x_o is generated or loaded.
+        fiducial_theta = np.array([config.fiducials[name] for name in model.param_names])
+        posterior_samples = None
+        default_name = "injected_spectra.pdf"
+    else:
+        posterior_path = _resolve_path(run_dir, args.posterior)
+        posterior = _load_posterior(posterior_path)
+        x_o, theta_fiducial = generate_or_load_mock_observation(config, simulator)
+        fiducial_theta = theta_fiducial.detach().cpu().numpy().reshape(-1)
 
-    n_samples = config.plotting.n_posterior_samples
-    print(f"--- drawing {n_samples} samples from {posterior_path} (x = x_o) ---")
-    posterior_samples = posterior.sample((n_samples,), x=x_o).detach().cpu().numpy()
+        n_samples = config.plotting.n_posterior_samples
+        print(f"--- drawing {n_samples} samples from {posterior_path} (x = x_o) ---")
+        posterior_samples = posterior.sample((n_samples,), x=x_o).detach().cpu().numpy()
+        default_name = "signal_noise_bands.pdf"
 
     rs_cfg = config.plotting.reconstructed_signal
     pls_curve = plotting.load_pls_curve(paths.DATA_DIR / config.plotting.pls_file)
 
-    out_path = _out_path(run_dir, args.out_name, "signal_noise_bands.pdf")
+    out_path = _out_path(run_dir, args.out_name, default_name)
     plotting.plot_signal_noise_bands(
         grid.f_eval.detach().cpu().numpy(),
-        template,
+        model,
         posterior_samples,
         fiducial_theta,
         pls_curve=pls_curve,
@@ -210,8 +210,8 @@ def _cmd_signal_bands(args):
 
 
 def _cmd_coverage(args):
-    config, template, grid, simulator, run_dir = _shared_setup(args)
-    names, labels = _names_and_labels(template)
+    config, model, grid, simulator, run_dir = _shared_setup(args)
+    names, labels = model.param_names, model.param_labels
 
     round_idx = args.round if args.round is not None else config.training.num_rounds - 1
     posterior_path = run_dir / "posteriors" / f"posterior_round{round_idx}.pkl"
@@ -232,10 +232,10 @@ def _cmd_coverage(args):
     # the practically relevant one (it is the only region the trained
     # posterior is ever actually queried at downstream).
     if round_idx == 0:
-        proposal = build_prior(config, template, device=simulator.device)
+        proposal = build_prior(config, model, device=simulator.device)
         proposal_desc = "the prior"
     else:
-        x_o, _ = generate_or_load_mock_observation(config, simulator, template)
+        x_o, _ = generate_or_load_mock_observation(config, simulator)
         prev_posterior = _load_posterior(run_dir / "posteriors" / f"posterior_round{round_idx - 1}.pkl")
         proposal = prev_posterior.set_default_x(x_o)
         proposal_desc = f"round {round_idx - 1}'s x_o-focused proposal"
@@ -288,10 +288,10 @@ def main():
     p_loss.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: loss_curves.pdf)")
     p_loss.set_defaults(func=_cmd_loss_curves)
 
-    p_bands = subparsers.add_parser("signal-bands", help="Reconstructed signal+noise credible-interval bands with PLS overlay")
+    p_bands = subparsers.add_parser("signal-bands", help="Reconstructed signal+foreground+noise credible-interval bands with PLS overlay")
     p_bands.add_argument("--config", required=True, help="Path to a YAML config (see config/default_config.yaml)")
-    p_bands.add_argument("--posterior", required=True, help="posterior_round*.pkl, relative to outputs/<run_name>/ unless absolute")
-    p_bands.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: signal_noise_bands.pdf)")
+    p_bands.add_argument("--posterior", default=None, help="posterior_round*.pkl, relative to outputs/<run_name>/ unless absolute (omit to plot only the fiducial/injected spectra)")
+    p_bands.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: signal_noise_bands.pdf, or injected_spectra.pdf without --posterior)")
     p_bands.set_defaults(func=_cmd_signal_bands)
 
     p_coverage = subparsers.add_parser("coverage", help="Simulation-based-calibration coverage (z-z) plot, one panel per parameter")

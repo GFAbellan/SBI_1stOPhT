@@ -23,9 +23,9 @@ import torch
 from sbi1opht import config as config_mod
 from sbi1opht import io_utils, paths
 from sbi1opht.frequency_grid import get_frequency_grid
-from sbi1opht.prior import build_prior, prior_param_names
+from sbi1opht.model import SpectralModel
+from sbi1opht.prior import build_prior
 from sbi1opht.simulator import Simulator, resolve_device
-from sbi1opht.templates import get_template
 
 
 def main():
@@ -40,12 +40,12 @@ def main():
     args = parser.parse_args()
 
     config = config_mod.load_config(args.config)
-    template = get_template(config.template.name)
+    model = SpectralModel.from_config(config)
     grid = get_frequency_grid(config)
     device = resolve_device(config.simulator.device)
-    simulator = Simulator(config, template, grid, device=device)
-    prior = build_prior(config, template, device=device)
-    param_names = prior_param_names(template)
+    simulator = Simulator(config, model, grid, device=device)
+    prior = build_prior(config, model, device=device)
+    param_names = model.param_names
 
     run_dir = paths.OUTPUTS_DIR / config.run_name
     run_dir.mkdir(parents=True, exist_ok=True)

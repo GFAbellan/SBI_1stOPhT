@@ -9,10 +9,18 @@ into a tree of small `@dataclass` containers mirroring the YAML structure
 the fiducials or the frequency grid.
 
 Validation performed here (fail fast at load time, not mid-run):
-- `template.name` must be a registered `SignalTemplate` (see `templates`).
-- `priors` must have exactly the keys `template.param_names + ["P", "A"]`,
-  in that order (this is `prior.prior_param_names(template)` -- the
-  authoritative parameter order used everywhere downstream).
+- `template.name` must be a registered `SignalTemplate` (see `templates`),
+  and every entry of `foregrounds` a registered `ForegroundTemplate` (see
+  `foregrounds`), listed at most once.
+- `priors` and `fiducials` must each have an entry for every parameter of
+  the active model -- `model.SpectralModel.param_names`: the template's
+  signal parameters, each active foreground's parameters, then `P`, `A`
+  (the authoritative `theta` column order used everywhere downstream; the
+  order of the YAML keys themselves doesn't matter). Entries for a
+  registered foreground that is *not* active are allowed and ignored, so a
+  config can keep fiducials/priors for all foregrounds and switch them on
+  or off by editing only the `foregrounds:` list. Any other key is an error
+  (most likely a typo).
 - `training.num_simulations_per_round` is resolved here to a `list[int]` of
   length `training.num_rounds` (a scalar is repeated; a list is length-
   checked) -- `sequential_npe.run_sequential_snpe` assumes this is already
@@ -22,7 +30,8 @@ Also computes `Config.simulation_hash` -- an opaque fingerprint of every
 config section that determines what `simulator(theta)` produces (template,
 priors, frequency grid, foregrounds), used by `io_utils.check_manifest_compatible`
 to guard against silently reusing simulation batches drawn under a different
-physics setup.
+physics setup. Only the *active* parameters' priors enter it, so keeping
+fiducials/priors for inactive foregrounds in a config doesn't change it.
 """
 from __future__ import annotations
 
@@ -35,6 +44,8 @@ from typing import Optional
 
 import yaml
 
+from .foregrounds import FOREGROUND_REGISTRY, get_foregrounds
+from .model import SpectralModel
 from .templates import TEMPLATE_REGISTRY, get_template
 
 
@@ -147,14 +158,23 @@ def _build_config(raw: dict, *, source_path: Optional[Path] = None) -> Config:
         raise ValueError(f"Unknown template.name {template_name!r}; available: {available}")
     template = get_template(template_name)
 
-    expected_prior_names = [*template.param_names, "P", "A"]
-    actual_prior_names = list(raw["priors"])
-    if actual_prior_names != expected_prior_names:
-        raise ValueError(
-            "config.priors must have exactly the keys "
-            f"{expected_prior_names} (template signal parameters + ['P', 'A']), "
-            f"in that order; got {actual_prior_names}"
-        )
+    foregrounds = [str(name) for name in (raw.get("foregrounds") or [])]
+    unknown = [name for name in foregrounds if name not in FOREGROUND_REGISTRY]
+    if unknown:
+        raise ValueError(f"Unknown foreground(s) {unknown}; available: {', '.join(sorted(FOREGROUND_REGISTRY))}")
+    if len(set(foregrounds)) != len(foregrounds):
+        raise ValueError(f"config.foregrounds lists a foreground more than once: {foregrounds}")
+    model = SpectralModel(template, get_foregrounds(foregrounds))
+
+    active_names = model.param_names
+    inactive_foreground_names = {
+        name
+        for fg_name, fg_cls in FOREGROUND_REGISTRY.items()
+        if fg_name not in foregrounds
+        for name in fg_cls.param_names
+    }
+    for section in ("priors", "fiducials"):
+        _check_param_keys(section, raw[section], active_names, inactive_foreground_names)
 
     training_raw = raw["training"]
     num_rounds = int(training_raw["num_rounds"])
@@ -162,10 +182,9 @@ def _build_config(raw: dict, *, source_path: Optional[Path] = None) -> Config:
         training_raw["num_simulations_per_round"], num_rounds
     )
 
-    foregrounds = list(raw.get("foregrounds", []))
     simulation_hash = _compute_simulation_hash(
         template_name=template_name,
-        priors=raw["priors"],
+        priors={name: raw["priors"][name] for name in active_names},
         frequency_grid=raw["frequency_grid"],
         foregrounds=foregrounds,
     )
@@ -201,6 +220,19 @@ def _build_config(raw: dict, *, source_path: Optional[Path] = None) -> Config:
         simulation_hash=simulation_hash,
         source_path=source_path,
     )
+
+
+def _check_param_keys(section: str, entries: dict, active_names: list[str], inactive_foreground_names: set[str]) -> None:
+    """Every active parameter must have an entry; extras are allowed only for inactive foregrounds' parameters."""
+    missing = [name for name in active_names if name not in entries]
+    unexpected = [name for name in entries if name not in active_names and name not in inactive_foreground_names]
+    if missing or unexpected:
+        raise ValueError(
+            f"config.{section} must have an entry for each of {active_names} "
+            "(template signal parameters, active foregrounds' parameters, then ['P', 'A']); "
+            f"missing {missing}, unexpected {unexpected} (entries for registered-but-inactive "
+            f"foregrounds are allowed: {sorted(inactive_foreground_names)})"
+        )
 
 
 def _resolve_num_simulations_per_round(spec, num_rounds: int) -> list[int]:

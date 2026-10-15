@@ -2,10 +2,16 @@
 
 GPU-batched PyTorch implementation of the chi-square-like mock-data
 generator the active pipeline actually trains on. For one draw of
-`theta = (theta_signal, P, A)`, the procedure is:
+`theta = (theta_signal, theta_foregrounds, P, A)` (column layout owned by
+`model.SpectralModel`), the procedure is:
 
-1. `std_signal = sqrt(Omega_signal(f, theta_signal))` -- **shared** between
-   the AA and TT channels.
+1. `std_signal = sqrt(Omega_sky(f, theta))` -- **shared** between the AA and
+   TT channels. `Omega_sky` is the 1stOPhT signal plus every active
+   foreground (`SpectralModel.omega_sky`): the foregrounds are additional
+   stochastic sky components, so they enter exactly where the signal does.
+   (Summing the spectra and drawing once is exact: a sum of independent
+   zero-mean Gaussian sky components is itself Gaussian with the summed
+   variance.) With no foregrounds configured this is just `Omega_GW`.
 2. Draw two independent `(n_freq, N_CHUNK)` standard-normal arrays, scale by
    `std_signal`, square, sum, and halve -> `c_signal` (`c2` in the original);
    this *exact* tensor is reused, unchanged, for both channels below.
@@ -22,7 +28,7 @@ processes one `theta` at a time -- and chunks internally over
 without managing GPU memory themselves.
 
 Precision (matters for *exact* fidelity, not just "close enough"):
-`template.omega_gw`/`noise.Omega_noiseh2_*` are evaluated in `float64`. This is
+`model.omega_sky`/`noise.Omega_noiseh2_*` are evaluated in `float64`. This is
 NOT a few-ULP nicety: `noise_Pacc`/`noise_Pims`'s intermediate products reach
 ~1e-54 at the low-frequency end of the grid (`f ~ 3e-5 Hz`) -- deep below
 `float32`'s subnormal floor (~1e-45) -- so evaluating the noise spectrum with
@@ -53,8 +59,9 @@ import h5py
 import torch
 from tqdm.auto import tqdm
 
-from . import constants, noise, paths, prior
+from . import constants, noise, paths
 from .frequency_grid import FrequencyGrid, coarse_grain
+from .model import SpectralModel
 
 
 def resolve_device(device_spec: str) -> torch.device:
@@ -67,25 +74,24 @@ def resolve_device(device_spec: str) -> torch.device:
 class Simulator:
     """Callable `simulator(theta) -> x`; see the module docstring for the procedure.
 
-    `theta`: `(B, n_signal_params + 2)` float32, columns ordered as
-    `prior.prior_param_names(template)` (the template's signal parameters,
-    then the LISA noise parameters `P`, `A` -- this order is authoritative
-    package-wide, see `prior.prior_param_names`).
+    `theta`: `(B, len(model.param_names))` float32, columns ordered as
+    `model.param_names` (the template's signal parameters, then each active
+    foreground's, then the LISA noise parameters `P`, `A` -- this order is
+    authoritative package-wide, see `model.SpectralModel`).
 
     `x`: `(B, 2 * frequency_grid.data_length)` float32,
     `[log10(Data_AA) | log10(Data_TT)]`.
     """
 
-    def __init__(self, config, template, frequency_grid: FrequencyGrid, device: Optional[torch.device] = None):
+    def __init__(self, config, model: SpectralModel, frequency_grid: FrequencyGrid, device: Optional[torch.device] = None):
         self.config = config
-        self.template = template
+        self.model = model
         self.grid = frequency_grid
         self.n_chunk = constants.N_CHUNK
-        self.n_signal_params = len(template.param_names)
         self.device = device if device is not None else resolve_device(config.simulator.device)
         self.simulation_batch_size = config.simulator.simulation_batch_size
         self.show_progress = config.progress.show_simulation_progress
-        # float64, NOT float32 (see module docstring): `template.omega_gw`/`noise.Omega_noiseh2_*`
+        # float64, NOT float32 (see module docstring): `model.omega_sky`/`noise.Omega_noiseh2_*`
         # are evaluated on this grid, and their intermediate terms underflow float32's subnormal
         # range at the low-frequency end. Only `std_signal`/`std_noise` get cast to float32, in
         # `_simulate_chunk`/`_channel_data`, right before the random-number combination.
@@ -116,7 +122,7 @@ class Simulator:
         """
         chunks = theta.split(self.simulation_batch_size, dim=0)
         outputs = [
-            # float64 in: `theta_signal`/`P`/`A` feed `template.omega_gw`/`noise.Omega_noiseh2_*`
+            # float64 in: `theta` feeds `model.omega_sky`/`noise.Omega_noiseh2_*`
             # (see module docstring); `_simulate_chunk` casts back to float32 for the random draws.
             self._simulate_chunk(chunk.to(device=self.device, dtype=torch.float64), generator)
             for chunk in tqdm(chunks, desc="simulating", disable=not self.show_progress)
@@ -130,18 +136,15 @@ class Simulator:
 
     def _simulate_chunk(self, theta: torch.Tensor, generator: Optional[torch.Generator]) -> torch.Tensor:
         """One internally-batched pass of the chi-square-like generator over `theta: (B, ...)` (float64)."""
-        n_sig = self.n_signal_params
-        theta_signal = theta[:, :n_sig]
-        P = theta[:, n_sig : n_sig + 1]
-        A = theta[:, n_sig + 1 : n_sig + 2]
+        P, A = self.model.noise_params(theta)  # (B, 1) each
         f = self.f
         B, F, C = theta.shape[0], f.shape[0], self.n_chunk
 
-        # --- shared signal contribution ("c2" in the original): drawn ONCE, reused for AA and TT ---
-        # `omega_gw` evaluated in float64 (see module docstring); only `std_signal` -- the factor
-        # actually multiplying the float32 Gaussian draws -- is cast down, mirroring the original's
-        # Float64-physics-then-Float32-randn split.
-        std_signal = torch.sqrt(self.template.omega_gw(f, theta_signal)).unsqueeze(-1).to(torch.float32)  # (B, F, 1)
+        # --- shared sky contribution ("c2" in the original): drawn ONCE, reused for AA and TT ---
+        # signal + foregrounds, evaluated in float64 (see module docstring); only `std_signal` --
+        # the factor actually multiplying the float32 Gaussian draws -- is cast down, mirroring the
+        # original's Float64-physics-then-Float32-randn split.
+        std_signal = torch.sqrt(self.model.omega_sky(f, theta)).unsqueeze(-1).to(torch.float32)  # (B, F, 1)
         eps1 = std_signal * self._randn((B, F, C), generator)
         eps2 = std_signal * self._randn((B, F, C), generator)
         c_signal = (eps1**2 + eps2**2) / 2  # (B, F, C), float32
@@ -159,7 +162,7 @@ class Simulator:
         """Linear-scale `Data = mean(c_signal + c_noise, over the N_CHUNK axis)` for one channel.
 
         `f`/`P`/`A` are float64 -- `omega_noise_fn` (`noise.Omega_noiseh2_AA`/`_TT`) is evaluated
-        in float64 for the same subnormal-underflow reason as `omega_gw` above (see module
+        in float64 for the same subnormal-underflow reason as `omega_sky` above (see module
         docstring); only `std_noise` is cast down to float32 before combining with `c_signal`.
         """
         Omega_noise = omega_noise_fn(f, constants.LISA_ARM_LENGTH, constants.SPEED_OF_LIGHT, P, A)  # (B, F), float64
@@ -199,7 +202,7 @@ class Simulator:
         return coarse_grain(legacy_binning, Data, inv_noise_weight.to(Data.dtype))
 
 
-def generate_or_load_mock_observation(config, simulator: Simulator, template):
+def generate_or_load_mock_observation(config, simulator: Simulator):
     """Build (or load) the one shared, seed-fixed mock observation `x_o` at `config.fiducials`.
 
     `run_sequential_sbi.py` (rounds >= 1), `run_mcmc.py`, and
@@ -211,11 +214,13 @@ def generate_or_load_mock_observation(config, simulator: Simulator, template):
     idempotent helper backed by `outputs/<run_name>/mock_observation.h5`).
 
     Returns `(x_o, theta_fiducial)`, both `(1, ...)` float32 tensors on
-    `simulator.device`. Raises `ValueError` if a previously-saved mock
-    observation under this `run_name` was built from a different seed or
-    fiducials than the active config (most likely a stale `run_name` reuse).
+    `simulator.device` (`theta_fiducial`'s columns ordered as
+    `simulator.model.param_names`). Raises `ValueError` if a previously-saved
+    mock observation under this `run_name` was built from a different seed or
+    fiducials -- or a different set of parameters, e.g. after enabling
+    foregrounds -- than the active config (most likely a stale `run_name` reuse).
     """
-    names = prior.prior_param_names(template)
+    names = simulator.model.param_names
     theta_fiducial = torch.tensor([[float(config.fiducials[name]) for name in names]], dtype=torch.float32)
     path = paths.OUTPUTS_DIR / config.run_name / "mock_observation.h5"
 
@@ -224,7 +229,8 @@ def generate_or_load_mock_observation(config, simulator: Simulator, template):
             x_o = torch.as_tensor(fh["x_o"][...], dtype=torch.float32)
             stored_theta = torch.as_tensor(fh["theta_fiducial"][...], dtype=torch.float32)
             stored_seed = int(fh.attrs["seed"])
-        if stored_seed != int(config.mock_observation.seed) or not torch.allclose(stored_theta, theta_fiducial):
+        same_theta = stored_theta.shape == theta_fiducial.shape and torch.allclose(stored_theta, theta_fiducial)
+        if stored_seed != int(config.mock_observation.seed) or not same_theta:
             raise ValueError(
                 f"{path} holds a mock observation built from a different seed/fiducials "
                 f"than the active config (seed {stored_seed} vs {config.mock_observation.seed}; "

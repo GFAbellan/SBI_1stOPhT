@@ -1,15 +1,19 @@
 """Foreground-template registry: mirrors `templates/base.py`.
 
-Empty today -- no astrophysical foreground is implemented yet -- but the
-extension point is real: a foreground contributes an *additive* term to the
-total signal energy density, `Omega_total = Omega_signal + sum(Omega_fg)`,
-evaluated on the same frequency grid. Wiring one in later means: (1) write
-`foregrounds/<name>.py` with an `omega_foreground(f, theta_fg)` function and
-a `@register_foreground class <Name>Foreground(ForegroundTemplate)`, (2)
-import it from `foregrounds/__init__.py`, (3) list it under the `foregrounds:`
-key in the YAML config, and (4) extend `simulator.Simulator` to sum its
-contribution into `Omega_signal` before the chi-square-like combination --
-no other module changes.
+A foreground contributes an *additive* term to the stochastic sky signal,
+`Omega_sky = Omega_signal + sum(Omega_fg)`, evaluated on the same frequency
+grid. `model.SpectralModel` does the summing (and lays out each active
+foreground's parameters in `theta`), so `Simulator`, `run_mcmc.py`'s
+likelihood, and the plotting all pick a new foreground up for free. Adding
+one means: (1) write its `omega_*(f, ...)` physics function and a
+`@register_foreground class <Name>Foreground(ForegroundTemplate)` in a module
+under `foregrounds/`, (2) import that module from `foregrounds/__init__.py`,
+and (3) list its `name` under `foregrounds:` in the YAML config, with a
+fiducial and a prior for each of its `param_names`.
+
+A foreground may have *no* free parameters (`param_names = []`, e.g. the
+fixed MBHB background): it then still adds its spectrum to every
+simulation, but contributes no `theta` columns, fiducials, or priors.
 """
 from __future__ import annotations
 
@@ -23,7 +27,8 @@ FOREGROUND_REGISTRY: dict[str, type["ForegroundTemplate"]] = {}
 class ForegroundTemplate(ABC):
     """Base class for an additive astrophysical-foreground spectrum."""
 
-    name: str
+    name: str  # registry key, as listed under `foregrounds:` in the config
+    display_name: str  # legend label in plots
     param_names: list[str]
     param_labels: list[str]
 
@@ -32,13 +37,14 @@ class ForegroundTemplate(ABC):
         """Evaluate this foreground's additive h^2 Omega_GW(f) contribution.
 
         Same calling convention as `SignalTemplate.omega_gw`: `theta` has
-        shape `(..., n_params)` (columns ordered as `param_names`), `f` has
-        shape `(n_freq,)`, and the result broadcasts to `(..., n_freq)`.
+        shape `(..., n_params)` (columns ordered as `param_names`; a trailing
+        axis of size 0 for a parameter-free foreground), `f` has shape
+        `(n_freq,)`, and the result broadcasts to `(..., n_freq)`.
         """
 
     @abstractmethod
     def default_prior_spec(self) -> dict:
-        """This foreground's default priors over its own `param_names`."""
+        """This foreground's default priors over its own `param_names` (`{}` if it has none)."""
 
 
 def register_foreground(cls):
@@ -54,5 +60,10 @@ def get_foreground(name: str) -> ForegroundTemplate:
     try:
         return FOREGROUND_REGISTRY[name]()
     except KeyError:
-        available = ", ".join(sorted(FOREGROUND_REGISTRY)) or "(none registered yet)"
+        available = ", ".join(sorted(FOREGROUND_REGISTRY)) or "(none registered -- is `sbi1opht.foregrounds` imported?)"
         raise KeyError(f"Unknown foreground {name!r}. Available: {available}") from None
+
+
+def get_foregrounds(names) -> list[ForegroundTemplate]:
+    """`[get_foreground(name) for name in names]`, preserving order (which sets their `theta` column order)."""
+    return [get_foreground(name) for name in names]

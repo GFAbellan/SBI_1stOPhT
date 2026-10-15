@@ -12,6 +12,10 @@ SPEED_OF_LIGHT = 3.0e8  # [m/s]
 # --- Mock-data generation (number of Monte-Carlo chunks per draw) ---
 N_CHUNK = 94
 
+# --- LISA observation time (3 yr science run, i.e. N_CHUNK chunks of ~11.5 days;
+# sets the galactic-WD foreground's knee/cutoff, see foregrounds/analytic.py) ---
+LISA_T_OBS_YR = 3.0
+
 # --- Cosmology (Saikawa-Shirai g*/g*S reference value, used in Fhsqr/aHovera) ---
 G_STAR_REF = 106.75
 

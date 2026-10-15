@@ -25,11 +25,21 @@ from getdist import MCSamples, plots
 from matplotlib import rc
 from scipy import stats
 
-from . import constants, noise
 
 _CENTRAL_STATISTICS = {
     "median": lambda x: np.median(x, axis=0),
     "mean": lambda x: np.mean(x, axis=0),
+}
+
+# One color per foreground (band, central curve, and fiducial alike), chosen
+# to stay distinct from the signal (tab:blue/red), noise (tab:orange/green)
+# and PLS (black) styling of `plot_signal_noise_bands`.
+FOREGROUND_COLORS = {
+    "WD": "tab:purple",
+    "SOBHB": "tab:cyan",
+    "ExWD": "tab:pink",
+    "EMRI": "tab:olive",
+    "MBHB": "tab:gray",
 }
 
 
@@ -139,11 +149,10 @@ def make_corner_plot(
     posterior corner plot; two draw an overlay (e.g. `--compare-mcmc`); the
     same helper serves both with no code change.
 
-    `names`/`labels`/`ranges`/`fiducials`: ordered as
-    `prior.prior_param_names(template)` (the template's signal parameters,
-    then `["P", "A"]`) -- driven generically by `template.param_names`/
-    `.param_labels` plus the fixed noise-parameter pair, so a new template
-    needs no changes here.
+    `names`/`labels`/`ranges`/`fiducials`: ordered as `model.param_names`
+    (the template's signal parameters, then each active foreground's, then
+    `["P", "A"]`) -- driven generically by `SpectralModel.param_names`/
+    `.param_labels`, so a new template or foreground needs no changes here.
     """
     g = plots.get_subplot_plotter()
     g.settings.legend_fontsize = 22
@@ -244,7 +253,7 @@ def plot_loss_curves(summary: dict, *, rounds: Optional[Sequence[int]] = None, o
 
 def plot_signal_noise_bands(
     f,
-    template,
+    model,
     posterior_samples,
     fiducial_theta,
     *,
@@ -254,7 +263,7 @@ def plot_signal_noise_bands(
     n_theta_draws: int = 5000,
     out_path: Optional[Path] = None,
 ):
-    """Standalone reconstructed-signal-and-noise figure with PLS overlay.
+    """Standalone reconstructed-signal, -foreground, and -noise figure with PLS overlay.
 
     A capability beyond `Plots_bubbles.ipynb`, which only
     ever drew this as a small corner-plot inset and only when
@@ -263,21 +272,33 @@ def plot_signal_noise_bands(
     plots"). Here it is a full standalone figure, usable alongside any
     corner plot, MCMC-overlaid or not.
 
-    For both `Omega_GW` (signal) and `Omega_noise^AA` (noise): thins
-    `posterior_samples` to `n_theta_draws` rows, evaluates the spectrum for
-    *all* of them in one batched, vectorized call (`template.omega_gw` /
-    `noise.Omega_noiseh2_AA` both broadcast a `(n_draws, 1)` parameter batch
-    against the `(n_freq,)` grid -- a speed/clarity improvement over the
-    original's per-draw Python loop with `tqdm`), then plots the
-    `central_statistic` curve ("median", matching the original's
-    `np.median`; "mean" also selectable via config) plus shaded
+    For `Omega_GW` (signal), every foreground with free parameters, and
+    `Omega_noise^AA` (noise): thins `posterior_samples` to `n_theta_draws`
+    rows, evaluates the spectrum for *all* of them in one batched, vectorized
+    call (`model.omega_signal`/`omega_foregrounds`/`omega_noise` all broadcast
+    a `(n_draws, n_params)` batch against the `(n_freq,)` grid -- a
+    speed/clarity improvement over the original's per-draw Python loop with
+    `tqdm`), then plots the `central_statistic` curve ("median", matching the
+    original's `np.median`; "mean" also selectable via config) plus shaded
     bands at each of `credible_intervals` (default 68%/95%, i.e. the
     16-84 / 2.5-97.5 percentiles -- the original's hard-coded choice), with
     the fiducial (truth) curve overlaid as a dotted reference and the PLS
-    curve (`load_pls_curve`) for context.
+    curve (`load_pls_curve`) for context. A fixed foreground (no free
+    parameters, e.g. "MBHB") has nothing to reconstruct and is drawn as a
+    single solid line. Foregrounds use one color each (`FOREGROUND_COLORS`);
+    their legend entry labels the central curve only, the dotted fiducial in
+    the same color being implied.
+
+    `posterior_samples=None` draws only the fiducial (injected) curves -- a
+    pre-run sanity check of what the mock observation is built from.
+
+    The y-range is set by the signal, noise, and PLS curves alone: the
+    foregrounds' exponential cutoffs (galactic/extragalactic WDs) reach
+    ~1e-300 inside the grid and would otherwise stretch a log axis over
+    hundreds of decades.
 
     `posterior_samples`/`fiducial_theta`: `(N, n_params)`/`(n_params,)`,
-    columns ordered as `prior.prior_param_names(template)`.
+    columns ordered as `model.param_names`.
     """
     try:
         central_fn = _CENTRAL_STATISTICS[central_statistic]
@@ -290,66 +311,77 @@ def plot_signal_noise_bands(
     # float32 over a band of mid-range frequencies (same subnormal-underflow
     # issue `simulator.py`'s module docstring documents for the simulator).
     f_t = torch.as_tensor(f, dtype=torch.float64)
-    n_sig = len(template.param_names)
-
     theta_fid = torch.as_tensor(fiducial_theta, dtype=torch.float64).reshape(1, -1)
-    Omega_gw_fid = template.omega_gw(f_t, theta_fid[:, :n_sig]).squeeze(0).numpy()
-    Omega_noise_fid = (
-        noise.Omega_noiseh2_AA(
-            f_t, constants.LISA_ARM_LENGTH, constants.SPEED_OF_LIGHT,
-            theta_fid[:, n_sig : n_sig + 1], theta_fid[:, n_sig + 1 : n_sig + 2],
-        )
-        .squeeze(0)
-        .numpy()
-    )
+    fid = {key: curve[0] for key, curve in _spectral_components(model, f_t, theta_fid).items()}
 
-    samples = np.asarray(posterior_samples)
-    if samples.shape[0] > n_theta_draws:
-        idx = np.random.default_rng(0).choice(samples.shape[0], size=n_theta_draws, replace=False)
-        samples = samples[idx]
-    theta = torch.as_tensor(samples, dtype=torch.float64)
+    draws = None
+    if posterior_samples is not None:
+        samples = np.asarray(posterior_samples)
+        if samples.shape[0] > n_theta_draws:
+            idx = np.random.default_rng(0).choice(samples.shape[0], size=n_theta_draws, replace=False)
+            samples = samples[idx]
+        draws = _spectral_components(model, f_t, torch.as_tensor(samples, dtype=torch.float64))
 
-    Omega_gw_draws = template.omega_gw(f_t, theta[:, :n_sig]).numpy()
-    Omega_noise_draws = noise.Omega_noiseh2_AA(
-        f_t, constants.LISA_ARM_LENGTH, constants.SPEED_OF_LIGHT,
-        theta[:, n_sig : n_sig + 1], theta[:, n_sig + 1 : n_sig + 2],
-    ).numpy()
+    def component(ax, key, **style):
+        if draws is None:
+            label = style["label_stub"] if style.get("compact_legend") else f"{style['label_stub']} (fiducial)"
+            ax.loglog(f_np, fid[key], color=style["fiducial_color"], ls=":", lw=1.5, label=label)
+        else:
+            _plot_reconstruction_band(
+                ax, f_np, draws[key], fid[key], central_fn, central_statistic, credible_intervals, **style,
+            )
 
     f_np = f_t.numpy()
     fig, ax = plt.subplots()
-    _plot_reconstruction_band(
-        ax, f_np, Omega_gw_draws, Omega_gw_fid, central_fn, central_statistic, credible_intervals,
-        band_color="tab:blue", fiducial_color="red", label_stub=r"$\Omega_{\rm GW} h^2$",
-    )
-    _plot_reconstruction_band(
-        ax, f_np, Omega_noise_draws, Omega_noise_fid, central_fn, central_statistic, credible_intervals,
-        band_color="tab:orange", fiducial_color="green", label_stub=r"$\Omega_{\rm noise}^{\rm AA} h^2$",
+    component(ax, "signal", band_color="tab:blue", fiducial_color="red", label_stub=r"$\Omega_{\rm GW} h^2$")
+    component(
+        ax, "noise", band_color="tab:orange", fiducial_color="green", label_stub=r"$\Omega_{\rm noise}^{\rm AA} h^2$",
     )
     if pls_curve is not None:
         f_pls, Omega_pls = pls_curve
         ax.loglog(f_pls, Omega_pls, color="black", label="PLS")
 
     ax.set_xlim(f_np[0], f_np[-1])
+    ylim = ax.get_ylim()
+    for fg in model.foregrounds:
+        color = FOREGROUND_COLORS.get(fg.name, "tab:brown")
+        if not fg.param_names:
+            ax.loglog(f_np, fid[fg.name], color=color, label=f"{fg.display_name} (fixed)")
+            continue
+        component(
+            ax, fg.name, band_color=color, fiducial_color=color, label_stub=fg.display_name, compact_legend=True,
+        )
+    ax.set_ylim(*ylim)
+
     ax.set_xlabel(r"$f / \mathrm{Hz}$")
     ax.set_ylabel(r"$h^2 \Omega$")
-    ax.legend(loc="upper center", fontsize=11)
+    ax.legend(loc="lower right", fontsize=9, ncol=2)
     if out_path is not None:
         fig.savefig(out_path)
     return fig
 
 
+def _spectral_components(model, f_t, theta):
+    """`{"signal", <each foreground name>, "noise": (N, n_freq) array}` for a `(N, n_params)` float64 `theta`."""
+    components = {"signal": model.omega_signal(f_t, theta).numpy()}
+    components.update({name: omega.numpy() for name, omega in model.omega_foregrounds(f_t, theta).items()})
+    components["noise"] = model.omega_noise(f_t, theta, "AA").numpy()
+    return components
+
+
 def _plot_reconstruction_band(
     ax, f, draws, fiducial_curve, central_fn, central_statistic, credible_intervals,
-    *, band_color, fiducial_color, label_stub,
+    *, band_color, fiducial_color, label_stub, compact_legend=False,
 ):
-    """One signal-or-noise band: dotted fiducial + central-statistic curve + nested CI fills.
+    """One signal, foreground, or noise band: dotted fiducial + central-statistic curve + nested CI fills.
 
     Narrower intervals are drawn last (on top, at higher alpha) so they read
     as the "core" of a wider, fainter outer band -- matching the original
     inset's `alpha=0.4` (68%) over `alpha=0.2` (95%) look, generalized to an
     arbitrary number/choice of `credible_intervals`.
     """
-    ax.loglog(f, central_fn(draws), color=band_color, label=f"{label_stub} (reconstructed, {central_statistic})")
+    central_label = label_stub if compact_legend else f"{label_stub} (reconstructed, {central_statistic})"
+    ax.loglog(f, central_fn(draws), color=band_color, label=central_label)
 
     intervals_widest_first = sorted(credible_intervals, reverse=True)
     alphas = np.linspace(0.15, 0.4, len(intervals_widest_first))
@@ -360,7 +392,8 @@ def _plot_reconstruction_band(
 
     # Plotted last so the fiducial (truth) curve renders on top of the
     # reconstructed central curve and CI fills, not hidden behind them.
-    ax.loglog(f, fiducial_curve, color=fiducial_color, ls=":", lw=1.5, label=f"{label_stub} (fiducial)")
+    fiducial_label = None if compact_legend else f"{label_stub} (fiducial)"
+    ax.loglog(f, fiducial_curve, color=fiducial_color, ls=":", lw=1.5, label=fiducial_label)
 
 
 def compute_coverage(

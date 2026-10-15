@@ -1,13 +1,18 @@
-"""Astrophysical-foreground registry (empty today; see `base.py`).
+"""Astrophysical-foreground registry.
 
-A future foreground module registers itself by being imported here, exactly
-like `templates/__init__.py` registers signal templates.
+Importing this package registers every built-in foreground so that
+`get_foreground(name)` can find it -- exactly like `templates/__init__.py`
+registers signal templates. The five foregrounds of arXiv:2607.15219:
+"WD", "SOBHB", "ExWD" (analytic), "EMRI" (tabulated, free amplitude) and
+"MBHB" (tabulated, fixed).
 """
-from .base import FOREGROUND_REGISTRY, ForegroundTemplate, get_foreground, register_foreground
+from . import analytic, tabulated  # noqa: F401  (registers WD/SOBHB/ExWD, EMRI/MBHB)
+from .base import FOREGROUND_REGISTRY, ForegroundTemplate, get_foreground, get_foregrounds, register_foreground
 
 __all__ = [
     "ForegroundTemplate",
     "FOREGROUND_REGISTRY",
     "get_foreground",
+    "get_foregrounds",
     "register_foreground",
 ]

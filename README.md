@@ -16,13 +16,16 @@ actually lives (`posterior.set_default_x(x_o)`).
 The codebase is also built to extend cleanly: `src/sbi1opht/templates/` and
 `src/sbi1opht/foregrounds/` are registry-based drop-in points for future
 1stOPhT templates (sound waves, turbulence, ...) and astrophysical
-foregrounds -- see [`templates/base.py`](src/sbi1opht/templates/base.py).
+foregrounds -- see [`templates/base.py`](src/sbi1opht/templates/base.py) and
+[`foregrounds/base.py`](src/sbi1opht/foregrounds/base.py). The five LISA
+foregrounds of [arXiv:2607.15219](https://arxiv.org/abs/2607.15219) are
+built in (see "Astrophysical foregrounds" below).
 
 ## Layout
 
 ```
 config/default_config.yaml   canonical, fully-commented config -- copy & edit, then --config your_copy.yaml
-data/                        static inputs (frequency grids, g*/g*S tables, PLS curve) -- read-only
+data/                        static inputs (frequency grids, g*/g*S tables, PLS curve, foregrounds/ tables) -- read-only
 src/sbi1opht/                the installable package: physics + SBI machinery (see module docstrings)
 scripts/                     4 cluster-launchable entry points (see "Running" below)
 notebooks/                   Plot_signal_slider.ipynb -- interactive Omega_GW / data-vector explorer
@@ -71,6 +74,30 @@ the precomputed 1000-bin grid (no coarse-graining, `data_length = 2000`);
 reproduce/compare against historical full-resolution results (orders of
 magnitude slower -- see `simulator.py`'s module docstring).
 
+### Astrophysical foregrounds
+
+`foregrounds:` takes any subset (default `[]`, none) of the five foregrounds
+of [arXiv:2607.15219](https://arxiv.org/abs/2607.15219), Sec. II.B:
+
+| name    | source                                   | spectrum                     | free parameter (Table I fiducial / Gaussian prior) |
+|---------|------------------------------------------|------------------------------|-----------------------------------------------------|
+| `WD`    | galactic white-dwarf binaries            | analytic, eqs. (5)-(7)       | `log10_A_WD`: -7.84 / sigma 0.21                    |
+| `SOBHB` | stellar-origin black-hole binaries       | analytic, eq. (8)            | `log10_A_SOBHB`: -12.38 / sigma 0.34                |
+| `ExWD`  | extragalactic white-dwarf binaries       | analytic, eq. (9)            | `log10_A_ExWD`: -11.06 / sigma 0.17                 |
+| `EMRI`  | extreme-mass-ratio inspirals             | tabulated, eq. (10)          | `log10_A_EMRI` (amplitude at 3 mHz): -11.34 / sigma 0.5 |
+| `MBHB`  | massive black-hole binaries (HS scenario)| tabulated, eq. (11)          | none -- fixed to the table                          |
+
+e.g. `foregrounds: [WD, SOBHB, ExWD, EMRI, MBHB]`. Each active foreground's
+spectrum is added to the signal (`Omega_sky = Omega_GW + sum Omega_fg`) in
+the simulator *and* in the Nautilus likelihood, and its parameters become
+extra `theta` columns, ordered `[signal..., foreground..., P, A]` (see
+`model.SpectralModel`). `default_config.yaml` already carries the Table I
+fiducials and priors for all four free amplitudes; entries for foregrounds
+not listed under `foregrounds:` are ignored, so switching foregrounds on or
+off means editing only that list. The tabulated spectra live in
+`data/foregrounds/`. To sanity-check the injected spectra before a run:
+`plot_results.py signal-bands --config cfg.yaml` (no `--posterior`).
+
 ## Running
 
 All four scripts are plain `argparse` CLIs -- no interactive prompts, safe to
@@ -105,14 +132,14 @@ posterior:
 python scripts/run_mcmc.py --config config/default_config.yaml [--n-live 2000]
 ```
 
-**4. Plotting** -- subcommands sharing config/template/posterior loading,
+**4. Plotting** -- subcommands sharing config/model/posterior loading,
 writing to `outputs/<run_name>/plots/`:
 
 ```bash
 python scripts/plot_results.py corner        --config cfg.yaml --posterior posteriors/posterior_round4.pkl [--compare-mcmc mcmc/nautilus_samples.npz]
 python scripts/plot_results.py corner-rounds --config cfg.yaml [--rounds 0 1 2 3]
 python scripts/plot_results.py loss-curves   --config cfg.yaml [--checkpoint posteriors/inference_round4.pkl]
-python scripts/plot_results.py signal-bands  --config cfg.yaml --posterior posteriors/posterior_round4.pkl
+python scripts/plot_results.py signal-bands  --config cfg.yaml [--posterior posteriors/posterior_round4.pkl]
 python scripts/plot_results.py coverage      --config cfg.yaml [--round 4] [--n-sims 500] [--n-posterior-samples 1000]
 ```
 
@@ -122,9 +149,12 @@ the *same* run (default: every round), one color per round and no MCMC --
 useful for visualizing how the posterior contracts round-over-round;
 `loss-curves` plots per-round training/validation losses straight out of a
 pickled `inference_round*.pkl` checkpoint's `.summary` (no TensorBoard
-parsing needed); `signal-bands` is the reconstructed-signal-and-noise figure
-(median/mean + credible-interval bands for both `Omega_GW` and `Omega_noise`,
-overlaid with the PLS curve and the mock observation); `coverage` runs a
+parsing needed); `signal-bands` is the reconstructed signal/foreground/noise
+figure (median/mean + credible-interval bands for `Omega_GW`, each varied
+foreground, and `Omega_noise`, with the fiducial curves and the PLS curve
+overlaid; a fixed foreground is drawn as a single line) -- without
+`--posterior` it plots only the fiducial (injected) spectra, as a pre-run
+check; `coverage` runs a
 simulation-based-calibration test (`sbi.analysis.run_sbc`) against `--n-sims`
 fresh `(theta, x)` pairs drawn from `--round`'s own training proposal (the
 prior for round 0; `posterior_{round-1}.set_default_x(x_o)` for any later
@@ -137,8 +167,9 @@ credible band.
 
 [`notebooks/Plot_signal_slider.ipynb`](notebooks/Plot_signal_slider.ipynb) --
 interactive sliders (via `ipywidgets.interact`) for the bubble-envelope
-`Omega_GW` spectrum (overlaid on the PLS curve) and for the simulated
-`log10(Data_AA)`/`log10(Data_TT)` data vectors. The data-vector widget calls
+`Omega_GW` spectrum and the foreground spectra (overlaid on the PLS curve)
+and for the simulated `log10(Data_AA)`/`log10(Data_TT)` data vectors; set
+`FOREGROUNDS` in its setup cell to choose which foregrounds are included. The data-vector widget calls
 `Simulator` directly, so it can never numerically diverge from what
 `run_sequential_sbi.py` actually trains on. Requires a Jupyter kernel with
 `sbi1opht` + `ipywidgets` installed (`pip install -e ".[notebook]"`), e.g.:

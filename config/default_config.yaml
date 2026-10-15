@@ -15,10 +15,22 @@ run_name: "bubble_env_WIDE_binNonUnif_4rounds_400ksims_linear"   # namespaces ou
 template:
   name: "bubble_envelope"
 
-# Astrophysical foregrounds: additive Omega_fg(f; theta_fg) contributions,
-# summed into the total signal before the chi-square-like combination. None
-# implemented yet -- this stays empty until sbi1opht.foregrounds gains one.
+# Astrophysical foregrounds: additive h^2 Omega_fg(f; theta_fg) contributions,
+# summed with the signal into the stochastic sky signal before the
+# chi-square-like combination (simulator AND Nautilus likelihood alike). Any
+# subset of the five foregrounds of arXiv:2607.15219, in any order (the order
+# sets their theta columns, between the signal and the noise parameters):
+#   WD    -- galactic white-dwarf binaries     (free: log10_A_WD)
+#   SOBHB -- stellar-origin BH binaries        (free: log10_A_SOBHB)
+#   ExWD  -- extragalactic white-dwarf binaries (free: log10_A_ExWD)
+#   EMRI  -- extreme-mass-ratio inspirals, tabulated (free: log10_A_EMRI, the
+#            amplitude at 3 mHz)
+#   MBHB  -- massive BH binaries, tabulated HS scenario (fixed: no parameters)
+# Each free parameter needs a fiducial and a prior below; entries for
+# foregrounds not listed here are ignored, so switching foregrounds on/off only
+# means editing this list.
 foregrounds: []
+# foregrounds: [WD, SOBHB, ExWD, EMRI, MBHB]   # all five, as in arXiv:2607.15219
 
 # The grid the simulator evaluates signal+noise spectra on.
 frequency_grid:
@@ -34,20 +46,27 @@ frequency_grid:
   precomputed_file: "f_1000bins_nonUnif_alpha0p75.dat"   # alternative: "f_1000bins_Unif.dat"
 
 # Mock-observation truth values x_o is generated at -- the current pipeline's fiducials.
-# Keys must be exactly template.param_names + ["P", "A"]; see prior.prior_param_names.
+# Needs an entry for every template parameter, every active foreground
+# parameter, and P, A (see model.SpectralModel.param_names).
 fiducials:
   log10_T: 2.0                        # T_* = 100 GeV
   log10_betaH: 1.6989700043360187     # beta_*/H_* = 50
   log10_kappaAlphaBlob: -0.3010299956639812   # kappa*alpha/(1+alpha) = 0.5
+  # Foreground amplitudes: Table I of arXiv:2607.15219 (used only if listed under `foregrounds:`)
+  log10_A_WD: -7.84
+  log10_A_SOBHB: -12.38
+  log10_A_ExWD: -11.06
+  log10_A_EMRI: -11.34                # h^2 Omega_EMRI at f = 3 mHz
   P: 15.0
   A: 3.0
 
 mock_observation:
   seed: 1234   # fixes the noise realization -- the ONE shared x_o every script targets (see simulator.generate_or_load_mock_observation)
 
-# Joint prior over template.param_names + ["P", "A"], in that order. These
-# are the "narrow" priors (use_narrow_priors = True). A "wide" alternative
-# is documented below for quick swapping:
+# Joint prior over the template parameters, the active foreground parameters,
+# and P, A (key order doesn't matter). The commented-out signal block below is
+# the "narrow" priors (use_narrow_priors = True); the active one is the "wide"
+# alternative:
 
 priors:
 #  log10_T:              {dist: uniform, low: 1.0,  high: 3.0}
@@ -56,6 +75,11 @@ priors:
   log10_T:              {dist: uniform, low: -1.0, high: 5.0}
   log10_betaH:          {dist: uniform, low: 1.0,  high: 4.0}
   log10_kappaAlphaBlob: {dist: uniform, low: -3.0, high: 0.0}
+  # Foreground amplitudes: Gaussian priors of Table I of arXiv:2607.15219 (mean = fiducial)
+  log10_A_WD:    {dist: normal, loc: -7.84,  scale: 0.21}
+  log10_A_SOBHB: {dist: normal, loc: -12.38, scale: 0.34}
+  log10_A_ExWD:  {dist: normal, loc: -11.06, scale: 0.17}
+  log10_A_EMRI:  {dist: normal, loc: -11.34, scale: 0.5}
   P: {dist: normal, loc: 15.0, scale: 3.0}    # Normal(15, 0.2*15)
   A: {dist: normal, loc: 3.0,  scale: 0.6}    # Normal(3, 0.2*3)
 

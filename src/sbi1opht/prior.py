@@ -1,8 +1,9 @@
 """Joint prior over signal + noise parameters.
 
 Builds a `sbi.utils.MultipleIndependent` joint distribution over
-`template.param_names + ["P", "A"]`, with each marginal's family and
-parameters read from `config.priors`. This deliberately replaces the
+`model.SpectralModel.param_names` (signal, then foreground, then the LISA
+noise parameters `P`, `A`), with each marginal's family and parameters read
+from `config.priors`. This deliberately replaces the
 original pipeline's hand-rolled `CustomPrior` / `process_prior` / `bounds()`
 machinery (~70 lines spread across the training notebook): `MultipleIndependent`
 *is* a fully-functional `torch.distributions.Distribution` -- `.sample()` and
@@ -40,19 +41,8 @@ def _build_marginal(name: str, spec: dict, device) -> Distribution:
     return builder(spec, device)
 
 
-def prior_param_names(template) -> list[str]:
-    """The joint prior's parameter order: signal parameters, then the LISA noise parameters.
-
-    This exact order is what `theta`'s columns mean everywhere in the
-    package (`Simulator`, `plot_results.py`'s corner/signal-bands plots, the
-    mock-observation fiducials, ...) -- defined once here so every consumer
-    agrees by construction.
-    """
-    return [*template.param_names, "P", "A"]
-
-
-def prior_ranges(config, template) -> list[tuple[Optional[float], Optional[float]]]:
-    """Per-parameter hard bounds straight from `config.priors`, in `prior_param_names` order.
+def prior_ranges(config, model) -> list[tuple[Optional[float], Optional[float]]]:
+    """Per-parameter hard bounds straight from `config.priors`, in `model.param_names` order.
 
     For `getdist.MCSamples(ranges=...)` (corner-plot bounds should reflect
     the prior's actual support, not be guessed from the posterior samples'
@@ -62,17 +52,17 @@ def prior_ranges(config, template) -> list[tuple[Optional[float], Optional[float
     to be unbounded".
     """
     ranges = []
-    for name in prior_param_names(template):
+    for name in model.param_names:
         spec = config.priors[name]
         low, high = spec.get("low"), spec.get("high")
         ranges.append((float(low) if low is not None else None, float(high) if high is not None else None))
     return ranges
 
 
-def build_prior(config, template, *, device=None) -> MultipleIndependent:
-    """Build the joint prior over `prior_param_names(template)`, on `device`.
+def build_prior(config, model, *, device=None) -> MultipleIndependent:
+    """Build the joint prior over `model.param_names` (a `model.SpectralModel`), on `device`.
 
-    `config.priors` must contain exactly these names, each mapping to a
+    `config.priors` must contain each of these names, mapping to a
     `{dist: "uniform"|"normal", ...family kwargs...}` spec -- validated by
     `config.load_config` before this is called.
 
@@ -85,6 +75,6 @@ def build_prior(config, template, *, device=None) -> MultipleIndependent:
     tensors are constructed with no `device=`, i.e. on CPU) for callers that
     only need `.sample()`/`.log_prob()` standalone (no `SNPE` involved).
     """
-    names = prior_param_names(template)
+    names = model.param_names
     marginals = [_build_marginal(name, config.priors[name], device) for name in names]
     return MultipleIndependent(marginals, validate_args=False)

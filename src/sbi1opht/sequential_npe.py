@@ -25,7 +25,6 @@ from sbi.utils.get_nn_models import posterior_nn
 from torch.utils.tensorboard import SummaryWriter
 
 from . import io_utils
-from .prior import prior_param_names
 
 
 class OnlineNormalizer(nn.Module):
@@ -142,7 +141,7 @@ def _fixup_reloaded_summary_writer(inference: SNPE, run_dir: Optional[Path] = No
 
 
 def run_sequential_snpe(
-    config, simulator, prior, x_o: torch.Tensor, template, run_dir: Path,
+    config, simulator, prior, x_o: torch.Tensor, run_dir: Path,
     *, start_round: int = 0, inference: Optional[SNPE] = None, posterior=None,
 ):
     """Run rounds `start_round..config.training.num_rounds - 1` of sequential SNPE_C (APT); return the final posterior.
@@ -187,7 +186,7 @@ def run_sequential_snpe(
     num_simulations = config.training.num_simulations_per_round
     de_spec = config.training.density_estimator
     show_sim_progress = config.progress.show_simulation_progress
-    param_names = prior_param_names(template)
+    param_names = simulator.model.param_names
 
     sim_dir = run_dir / "simulations"
     posterior_dir = run_dir / "posteriors"
