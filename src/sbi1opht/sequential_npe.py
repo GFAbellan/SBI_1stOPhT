@@ -140,6 +140,28 @@ def _fixup_reloaded_summary_writer(inference: SNPE, run_dir: Optional[Path] = No
     )
 
 
+def _sample_with_finite_prior(proposal, prior, n: int, **sample_kwargs) -> torch.Tensor:
+    """`proposal.sample((n,))`, redrawing any row where `prior.log_prob` is not finite.
+
+    torch's `Uniform` is inconsistent at its upper edge: its `support` is the
+    closed interval `[low, high]` (so sbi's posterior sampler, which rejects
+    samples outside the prior's support, keeps a draw at exactly `high`), but
+    `log_prob` uses `[low, high)` and returns -inf there -- which aborts the
+    SNPE_C atomic loss ("NaN/Inf present in prior eval"). A posterior pressing
+    against a uniform prior edge (e.g. `log10_kappaAlphaBlob` at 0) can hit
+    exactly `high` in float32: observed once in 600k draws. Such points carry
+    zero prior density, so dropping and redrawing them changes nothing else.
+    """
+    theta = proposal.sample((n,), **sample_kwargs)
+    while True:
+        finite = torch.isfinite(prior.log_prob(theta))
+        if finite.all():
+            return theta
+        n_bad = int((~finite).sum())
+        print(f"redrawing {n_bad} proposal sample(s) with zero prior density (on a uniform prior's upper edge)")
+        theta = torch.cat([theta[finite], proposal.sample((n_bad,), **sample_kwargs)])
+
+
 def run_sequential_snpe(
     config, simulator, prior, x_o: torch.Tensor, run_dir: Path,
     *, start_round: int = 0, inference: Optional[SNPE] = None, posterior=None,
@@ -228,7 +250,9 @@ def run_sequential_snpe(
             theta = proposal.sample((num_simulations[k],))
         else:
             proposal = posterior.set_default_x(x_o)
-            theta = proposal.sample((num_simulations[k],), show_progress_bars=show_sim_progress)
+            theta = _sample_with_finite_prior(
+                proposal, prior, num_simulations[k], show_progress_bars=show_sim_progress
+            )
         print(
             f"--- sequential SNPE round {k}/{num_rounds - 1}: "
             f"simulating {num_simulations[k]} draws from "
