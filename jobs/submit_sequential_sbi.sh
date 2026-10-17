@@ -4,8 +4,8 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=18
 #SBATCH --gpus=1
-#SBATCH --partition=gpu_a100
-#SBATCH --time=1-00:00:00
+#SBATCH --partition=gpu_h100
+#SBATCH --time=5:00:00
 #SBATCH --output=R-%x.%j.out
 #SBATCH --error=R-%x.%j.err
 # Uncomment and set if your account has more than one SLURM allocation:

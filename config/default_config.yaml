@@ -7,7 +7,7 @@
 # config is written to `outputs/<run_name>/config_used.yaml` by every run, so
 # results stay reproducible even if you later edit this file.
 
-run_name: "bubble_env_WIDE_binNonUnif_4rounds_400ksims_linear"   # namespaces outputs/<run_name>/...
+run_name: "bubble_env_WIDE_binNonUnif_4rounds_800ksims_linear"   # namespaces outputs/<run_name>/...
 
 # Which 1stOPhT signal template to fit. Must be a name registered
 # in sbi1opht.templates.TEMPLATE_REGISTRY -- "bubble_envelope" is the only one
@@ -98,7 +98,7 @@ training:
   # (resolved + length-checked by config.load_config). Round 0 simulates from
   # the prior; every later round simulates from posterior.set_default_x(x_o)
   # -- concentrating budget on the actual observation's posterior mass.
-  num_simulations_per_round: [100000, 50000, 50000, 200000]
+  num_simulations_per_round: [100000, 50000, 50000, 600000]
   learning_rate: 1.0e-4
   validation_fraction: 0.2
   max_num_epochs: 200

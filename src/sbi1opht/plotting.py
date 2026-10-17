@@ -195,6 +195,13 @@ def make_corner_plot(
             if ax is not None:
                 for spine in ax.spines.values():
                     spine.set_linewidth(1.5)
+    # getdist scales `legend_fontsize` down with the number of subplots, which
+    # leaves the figure legend tiny on a 7+ parameter triangle; size it directly.
+    if g.legend is not None:
+        for text in g.legend.get_texts():
+            text.set_fontsize(28)
+        for line in g.legend.get_lines():
+            line.set_linewidth(4.0)
 
     if out_path is not None:
         g.export(str(out_path))
@@ -355,7 +362,7 @@ def plot_signal_noise_bands(
 
     ax.set_xlabel(r"$f / \mathrm{Hz}$")
     ax.set_ylabel(r"$h^2 \Omega$")
-    ax.legend(loc="lower right", fontsize=9, ncol=2)
+    ax.legend(loc="upper center", fontsize=9, ncol=2)
     if out_path is not None:
         fig.savefig(out_path)
     return fig
