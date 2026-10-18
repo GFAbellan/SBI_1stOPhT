@@ -1,0 +1,28 @@
+# HTCondor submit file. On a SLURM cluster use the equivalent
+# jobs/slurm/generate_simulations.sh instead (see README "SLURM jobs").
+#
+# The standalone prior-sampling tool (scripts/generate_simulations.py) on one GPU.
+#
+# Usage (from the repo root; --n-simulations is required by the script):
+#   condor_submit jobs/htcondor/generate_simulations.sub [config=path/to/config.yaml] args="--n-simulations <N> [--label <name>] [--seed <seed>]"
+# Example:
+#   condor_submit jobs/htcondor/generate_simulations.sub config=config/my_run.yaml args="--n-simulations 20000 --label eval_set --seed 0"
+
+config     = $(config:config/default_config.yaml)
+args       = $(args:)
+
+universe   = vanilla
+executable = jobs/htcondor/run.sh
+arguments  = "generate_simulations.py $(config) $(args)"
+getenv     = False
+
+request_gpus   = 1
+request_cpus   = 8
+request_memory = 32 GB
+
+output = condor-logs/generate_simulations.$(Cluster).out
+error  = condor-logs/generate_simulations.$(Cluster).err
+log    = condor-logs/generate_simulations.$(Cluster).log
+
+batch_name = sbi1opht_generate_simulations
+queue

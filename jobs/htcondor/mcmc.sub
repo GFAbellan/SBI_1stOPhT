@@ -1,0 +1,29 @@
+# HTCondor submit file. On a SLURM cluster use the equivalent
+# jobs/slurm/mcmc.sh instead (see README "SLURM jobs").
+#
+# The CPU-only Nautilus nested-sampling cross-check (scripts/run_mcmc.py) over
+# the same shared mock observation as run_sequential_sbi.py.
+#
+# Usage (from the repo root; both variables are optional):
+#   condor_submit jobs/htcondor/mcmc.sub [config=path/to/config.yaml] [args="--n-live <N>"]
+# Example:
+#   condor_submit jobs/htcondor/mcmc.sub config=config/my_run.yaml args="--n-live 3000"
+
+config     = $(config:config/default_config.yaml)
+args       = $(args:)
+
+universe   = vanilla
+executable = jobs/htcondor/run.sh
+arguments  = "run_mcmc.py $(config) $(args)"
+getenv     = False
+
+# No GPU: nautilus runs with pool=None; the CPUs give BLAS/threading headroom.
+request_cpus   = 32
+request_memory = 16 GB
+
+output = condor-logs/mcmc.$(Cluster).out
+error  = condor-logs/mcmc.$(Cluster).err
+log    = condor-logs/mcmc.$(Cluster).log
+
+batch_name = sbi1opht_mcmc
+queue

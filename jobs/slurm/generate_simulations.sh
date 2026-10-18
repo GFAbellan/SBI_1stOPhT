@@ -1,4 +1,6 @@
 #!/bin/bash
+# SLURM job script. On an HTCondor cluster use the equivalent
+# jobs/htcondor/generate_simulations.sub instead (see README "HTCondor jobs").
 #SBATCH --job-name=sbi1opht_generate_simulations
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
@@ -15,15 +17,15 @@
 # held-out evaluation/validation set, debugs the Simulator on a fresh prior
 # draw, or seeds a future non-sequential baseline -- independently useful
 # *outside* the sequential-SNPE loop, which generates its own per-round batches
-# inline (see submit_sequential_sbi.sh). Same GPU-batched Simulator, hence the
+# inline (see jobs/slurm/sequential_sbi.sh). Same GPU-batched Simulator, hence the
 # same partition/module setup.
 #
 # Usage (--n-simulations is required by the script):
-#   sbatch submit_generate_simulations.sh [path/to/config.yaml] -- --n-simulations <N> [--label <name>] [--seed <seed>]
+#   sbatch jobs/slurm/generate_simulations.sh [path/to/config.yaml] -- --n-simulations <N> [--label <name>] [--seed <seed>]
 # Example:
-#   sbatch submit_generate_simulations.sh config/default_config.yaml -- --n-simulations 20000 --label eval_set --seed 0
+#   sbatch jobs/slurm/generate_simulations.sh config/default_config.yaml -- --n-simulations 20000 --label eval_set --seed 0
 # (the literal "--" separates the optional config path from generate_simulations.py's own flags;
-#  omit the config path entirely to use config/default_config.yaml: `sbatch submit_generate_simulations.sh -- --n-simulations 20000`)
+#  omit the config path entirely to use config/default_config.yaml: `sbatch jobs/slurm/generate_simulations.sh -- --n-simulations 20000`)
 
 module purge
 module load 2024

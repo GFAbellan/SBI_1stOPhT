@@ -1,0 +1,38 @@
+# HTCondor submit file. On a SLURM cluster use the equivalent
+# jobs/slurm/sequential_sbi.sh instead (see README "SLURM jobs").
+#
+# The merged sequential-NPE generation+training loop (scripts/run_sequential_sbi.py)
+# on one GPU.
+#
+# Usage (from the repo root; both variables are optional):
+#   condor_submit jobs/htcondor/sequential_sbi.sub [config=path/to/config.yaml] [args="<extra run_sequential_sbi.py args>"]
+# Examples:
+#   condor_submit jobs/htcondor/sequential_sbi.sub
+#   condor_submit jobs/htcondor/sequential_sbi.sub config=config/my_run.yaml
+#   condor_submit jobs/htcondor/sequential_sbi.sub config=config/my_run.yaml args="--resume-from-round 3"
+#
+# If the run is interrupted, posteriors/{inference,posterior}_round<k>.pkl are
+# checkpointed after every completed round -- resubmit with the same config and
+# args="--resume-from-round <k+1>".
+
+config     = $(config:config/default_config.yaml)
+args       = $(args:)
+
+universe   = vanilla
+executable = jobs/htcondor/run.sh
+arguments  = "run_sequential_sbi.py $(config) $(args)"
+getenv     = False
+
+request_gpus   = 1
+request_cpus   = 8
+request_memory = 64 GB
+# >= 30 GB GPUs (V100-32GB / A100 / H100): the inference object keeps every
+# round's (theta, x) on the training device.
+requirements   = (TARGET.GPUs_GlobalMemoryMb >= 30000)
+
+output = condor-logs/sequential_sbi.$(Cluster).out
+error  = condor-logs/sequential_sbi.$(Cluster).err
+log    = condor-logs/sequential_sbi.$(Cluster).log
+
+batch_name = sbi1opht_sequential_sbi
+queue

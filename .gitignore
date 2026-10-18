@@ -12,3 +12,6 @@ outputs/*
 sbi-logs/
 *.out
 *.err
+
+# HTCondor logs
+condor-logs/

@@ -1,4 +1,6 @@
 #!/bin/bash
+# SLURM job script. On an HTCondor cluster use the equivalent
+# jobs/htcondor/mcmc.sub instead (see README "HTCondor jobs").
 #SBATCH --job-name=sbi1opht_mcmc
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
@@ -19,10 +21,10 @@
 # internal BLAS/threading some headroom); no GPU partition needed.
 #
 # Usage:
-#   sbatch submit_mcmc.sh [path/to/config.yaml] [--n-live <N>]
+#   sbatch jobs/slurm/mcmc.sh [path/to/config.yaml] [--n-live <N>]
 # Examples:
-#   sbatch submit_mcmc.sh
-#   sbatch submit_mcmc.sh config/my_run.yaml --n-live 3000
+#   sbatch jobs/slurm/mcmc.sh
+#   sbatch jobs/slurm/mcmc.sh config/my_run.yaml --n-live 3000
 
 module purge
 module load 2024

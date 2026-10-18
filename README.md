@@ -29,7 +29,7 @@ data/                        static inputs (frequency grids, g*/g*S tables, PLS 
 src/sbi1opht/                the installable package: physics + SBI machinery (see module docstrings)
 scripts/                     4 cluster-launchable entry points (see "Running" below)
 notebooks/                   Plot_signal_slider.ipynb -- interactive Omega_GW / data-vector explorer
-jobs/                        SLURM job templates for the 4 entry points
+jobs/                        job templates: htcondor/*.sub (HTCondor) and slurm/*.sh (SLURM)
 outputs/<run_name>/          all run artifacts, namespaced by config.run_name (created on first run)
 ```
 
@@ -101,7 +101,7 @@ off means editing only that list. The tabulated spectra live in
 ## Running
 
 All four scripts are plain `argparse` CLIs -- no interactive prompts, safe to
-launch via SLURM (templates in `jobs/`, see below).
+launch via HTCondor or SLURM (templates in `jobs/`, see below).
 
 **1. Sequential SBI (primary workflow)** -- runs the whole multi-round
 generation+training loop (sequential NPE is intrinsically interleaved: round
@@ -178,17 +178,52 @@ and for the simulated `log10(Data_AA)`/`log10(Data_TT)` data vectors; set
 python -m ipykernel install --user --name sbi1opht --display-name "Python (sbi1opht)"
 ```
 
+## HTCondor jobs
+
+`jobs/htcondor/` has one submit file per script, all running through
+`jobs/htcondor/run.sh` with the repo's `.venv`. Build that venv once on the
+login node (Python >= 3.11; the `cu121` torch build supports the V100, A100
+and H100 GPUs). `sbi==0.22.0` matches the version existing
+`posteriors/*.pkl` checkpoints were pickled with -- newer `sbi` releases
+moved the classes those pickles reference, so `--resume-from-round` and
+`plot_results.py` would fail to load them:
+
+```bash
+/usr/bin/python3.12 -m venv .venv
+.venv/bin/pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cu121
+.venv/bin/pip install "sbi==0.22.0" "numpy<2"
+.venv/bin/pip install -e .
+```
+
+Submit from the repo root, passing the config and any extra script
+arguments as submit variables (both optional; logs go to `condor-logs/`):
+
+```bash
+condor_submit jobs/htcondor/sequential_sbi.sub config=config/my_run.yaml args="--resume-from-round 3"
+condor_submit jobs/htcondor/generate_simulations.sub config=config/my_run.yaml args="--n-simulations 20000 --label eval_set"
+condor_submit jobs/htcondor/mcmc.sub config=config/my_run.yaml args="--n-live 3000"
+```
+
+To start the MCMC cross-check as soon as a sequential-SBI run has written its
+mock observation, run `jobs/htcondor/watch_and_submit_mcmc.sh` in the
+background on the submit node (worker nodes cannot submit jobs):
+
+```bash
+nohup jobs/htcondor/watch_and_submit_mcmc.sh config/my_run.yaml "--n-live 3000" \
+    > condor-logs/watch_and_submit_mcmc.$(date +%s).out 2>&1 &
+```
+
 ## SLURM jobs
 
-`jobs/` has one template per script (GPU partition for the two
+`jobs/slurm/` has one template per script (GPU partition for the two
 `Simulator`-driven, GPU-batched workflows; CPU-only `rome` for the
 `nautilus`-based MCMC cross-check). Each documents its own usage/argument
 forwarding at the top -- e.g.:
 
 ```bash
-sbatch jobs/submit_sequential_sbi.sh config/my_run.yaml --resume-from-round 3
-sbatch jobs/submit_generate_simulations.sh config/my_run.yaml -- --n-simulations 20000 --label eval_set
-sbatch jobs/submit_mcmc.sh config/my_run.yaml --n-live 3000
+sbatch jobs/slurm/sequential_sbi.sh config/my_run.yaml --resume-from-round 3
+sbatch jobs/slurm/generate_simulations.sh config/my_run.yaml -- --n-simulations 20000 --label eval_set
+sbatch jobs/slurm/mcmc.sh config/my_run.yaml --n-live 3000
 ```
 
 Adjust `--partition`/`--time`/`--cpus-per-task`/`--account` for your

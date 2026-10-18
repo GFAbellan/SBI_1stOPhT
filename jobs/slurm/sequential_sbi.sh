@@ -1,4 +1,6 @@
 #!/bin/bash
+# SLURM job script. On an HTCondor cluster use the equivalent
+# jobs/htcondor/sequential_sbi.sub instead (see README "HTCondor jobs").
 #SBATCH --job-name=sbi1opht_sequential_sbi
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
@@ -18,11 +20,11 @@
 # from `config.storage.batch_size`, the on-disk batch size).
 #
 # Usage:
-#   sbatch submit_sequential_sbi.sh [path/to/config.yaml] [extra run_sequential_sbi.py args...]
+#   sbatch jobs/slurm/sequential_sbi.sh [path/to/config.yaml] [extra run_sequential_sbi.py args...]
 # Examples:
-#   sbatch submit_sequential_sbi.sh
-#   sbatch submit_sequential_sbi.sh config/my_run.yaml
-#   sbatch submit_sequential_sbi.sh config/my_run.yaml --resume-from-round 3
+#   sbatch jobs/slurm/sequential_sbi.sh
+#   sbatch jobs/slurm/sequential_sbi.sh config/my_run.yaml
+#   sbatch jobs/slurm/sequential_sbi.sh config/my_run.yaml --resume-from-round 3
 
 module purge
 module load 2024
@@ -47,7 +49,7 @@ cd "$REPO"
 # does not finish within the walltime above, `run_sequential_snpe` has already
 # checkpointed posteriors/{inference,posterior}_round<k>.pkl after every
 # completed round -- resubmit with the SAME run_name and:
-#   sbatch submit_sequential_sbi.sh "$CONFIG" --resume-from-round <k>
+#   sbatch jobs/slurm/sequential_sbi.sh "$CONFIG" --resume-from-round <k>
 "$PYTHON" -u "$REPO/scripts/run_sequential_sbi.py" --config "$CONFIG" "$@" | stdbuf -oL tr '\r' '\n'
 
 echo "========= Job finished at $(date) ========="
