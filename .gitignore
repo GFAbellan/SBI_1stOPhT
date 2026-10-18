@@ -15,3 +15,6 @@ sbi-logs/
 
 # HTCondor logs
 condor-logs/
+
+# Python virtualenv
+.venv/
