@@ -23,7 +23,7 @@ from .foregrounds import get_foregrounds
 from .templates import get_template
 
 NOISE_PARAM_NAMES = ["P", "A"]
-NOISE_PARAM_LABELS = [r"$A_p$", r"$A_{\rm acc}$"]
+NOISE_PARAM_LABELS = [r"A_p", r"A_{\rm acc}"]
 
 _NOISE_FUNCTIONS = {"AA": noise.Omega_noiseh2_AA, "TT": noise.Omega_noiseh2_TT}
 
@@ -50,8 +50,11 @@ class SpectralModel:
 
     @classmethod
     def from_config(cls, config) -> "SpectralModel":
-        """The model a config describes: `config.template.name` plus every foreground in `config.foregrounds`."""
-        return cls(get_template(config.template.name), get_foregrounds(config.foregrounds))
+        """The model a config describes: `config.template` (name + parametrization) plus every foreground in `config.foregrounds`."""
+        return cls(
+            get_template(config.template.name, config.template.parametrization),
+            get_foregrounds(config.foregrounds),
+        )
 
     @property
     def param_names(self) -> list[str]:

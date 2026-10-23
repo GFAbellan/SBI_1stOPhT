@@ -9,7 +9,8 @@ into a tree of small `@dataclass` containers mirroring the YAML structure
 the fiducials or the frequency grid.
 
 Validation performed here (fail fast at load time, not mid-run):
-- `template.name` must be a registered `SignalTemplate` (see `templates`),
+- `template.name` (+ optional `template.parametrization`, default
+  `"cosmo"`) must be a registered `SignalTemplate` (see `templates`),
   and every entry of `foregrounds` a registered `ForegroundTemplate` (see
   `foregrounds`), listed at most once.
 - `priors` and `fiducials` must each have an entry for every parameter of
@@ -19,8 +20,12 @@ Validation performed here (fail fast at load time, not mid-run):
   order of the YAML keys themselves doesn't matter). Entries for a
   registered foreground that is *not* active are allowed and ignored, so a
   config can keep fiducials/priors for all foregrounds and switch them on
-  or off by editing only the `foregrounds:` list. Any other key is an error
-  (most likely a typo).
+  or off by editing only the `foregrounds:` list. Entries for the signal's
+  *other* parametrization are allowed too: its priors set the target prior
+  of derived constraints (`derived`), and its fiducials, where they follow
+  deterministically from the active ones (e.g. peak from cosmo), are filled
+  in here -- and must agree if also given. Any other key is an error (most
+  likely a typo).
 - `training.num_simulations_per_round` is resolved here to a `list[int]` of
   length `training.num_rounds` (a scalar is repeated; a list is length-
   checked) -- `sequential_npe.run_sequential_snpe` assumes this is already
@@ -38,20 +43,23 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 import yaml
 
+from .derived import derived_fiducials
 from .foregrounds import FOREGROUND_REGISTRY, get_foregrounds
 from .model import SpectralModel
-from .templates import TEMPLATE_REGISTRY, get_template
+from .templates import DEFAULT_PARAMETRIZATION, alternate_param_names, get_template
 
 
 @dataclass(frozen=True)
 class TemplateConfig:
     name: str
+    parametrization: str = DEFAULT_PARAMETRIZATION
 
 
 @dataclass(frozen=True)
@@ -63,6 +71,9 @@ class FrequencyGridConfig:
 @dataclass(frozen=True)
 class MockObservationConfig:
     seed: int
+    # Copy x_o from this other run instead of simulating it (same data across
+    # runs in different parametrizations); see `simulator.generate_or_load_mock_observation`.
+    reuse_from_run: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -153,10 +164,11 @@ def load_config(path) -> Config:
 
 def _build_config(raw: dict, *, source_path: Optional[Path] = None) -> Config:
     template_name = raw["template"]["name"]
-    if template_name not in TEMPLATE_REGISTRY:
-        available = ", ".join(sorted(TEMPLATE_REGISTRY)) or "(none registered -- is `sbi1opht.templates` imported?)"
-        raise ValueError(f"Unknown template.name {template_name!r}; available: {available}")
-    template = get_template(template_name)
+    parametrization = raw["template"].get("parametrization", DEFAULT_PARAMETRIZATION)
+    try:
+        template = get_template(template_name, parametrization)
+    except KeyError as err:
+        raise ValueError(err.args[0]) from None
 
     foregrounds = [str(name) for name in (raw.get("foregrounds") or [])]
     unknown = [name for name in foregrounds if name not in FOREGROUND_REGISTRY]
@@ -167,14 +179,23 @@ def _build_config(raw: dict, *, source_path: Optional[Path] = None) -> Config:
     model = SpectralModel(template, get_foregrounds(foregrounds))
 
     active_names = model.param_names
-    inactive_foreground_names = {
+    allowed_extra_names = {
         name
         for fg_name, fg_cls in FOREGROUND_REGISTRY.items()
         if fg_name not in foregrounds
         for name in fg_cls.param_names
-    }
-    for section in ("priors", "fiducials"):
-        _check_param_keys(section, raw[section], active_names, inactive_foreground_names)
+    } | set(alternate_param_names(template_name, parametrization))
+
+    fiducials = {name: float(value) for name, value in raw["fiducials"].items()}
+    for name, value in derived_fiducials(template_name, fiducials).items():
+        if name in fiducials and not math.isclose(fiducials[name], value, rel_tol=1e-9, abs_tol=1e-9):
+            raise ValueError(
+                f"config.fiducials[{name!r}] = {fiducials[name]} disagrees with {value}, "
+                "derived from the fiducials of the other parametrization"
+            )
+        fiducials[name] = value
+    _check_param_keys("priors", raw["priors"], active_names, allowed_extra_names)
+    _check_param_keys("fiducials", fiducials, active_names, allowed_extra_names)
 
     training_raw = raw["training"]
     num_rounds = int(training_raw["num_rounds"])
@@ -184,6 +205,7 @@ def _build_config(raw: dict, *, source_path: Optional[Path] = None) -> Config:
 
     simulation_hash = _compute_simulation_hash(
         template_name=template_name,
+        parametrization=parametrization,
         priors={name: raw["priors"][name] for name in active_names},
         frequency_grid=raw["frequency_grid"],
         foregrounds=foregrounds,
@@ -191,11 +213,14 @@ def _build_config(raw: dict, *, source_path: Optional[Path] = None) -> Config:
 
     return Config(
         run_name=str(raw["run_name"]),
-        template=TemplateConfig(name=template_name),
+        template=TemplateConfig(name=template_name, parametrization=parametrization),
         foregrounds=foregrounds,
         frequency_grid=FrequencyGridConfig(**raw["frequency_grid"]),
-        fiducials={name: float(value) for name, value in raw["fiducials"].items()},
-        mock_observation=MockObservationConfig(seed=int(raw["mock_observation"]["seed"])),
+        fiducials=fiducials,
+        mock_observation=MockObservationConfig(
+            seed=int(raw["mock_observation"]["seed"]),
+            reuse_from_run=raw["mock_observation"].get("reuse_from_run"),
+        ),
         priors=dict(raw["priors"]),
         simulator=SimulatorConfig(**raw["simulator"]),
         storage=StorageConfig(**raw["storage"]),
@@ -222,16 +247,16 @@ def _build_config(raw: dict, *, source_path: Optional[Path] = None) -> Config:
     )
 
 
-def _check_param_keys(section: str, entries: dict, active_names: list[str], inactive_foreground_names: set[str]) -> None:
-    """Every active parameter must have an entry; extras are allowed only for inactive foregrounds' parameters."""
+def _check_param_keys(section: str, entries: dict, active_names: list[str], allowed_extra_names: set[str]) -> None:
+    """Every active parameter must have an entry; extras are allowed only for inactive foregrounds / the other parametrization."""
     missing = [name for name in active_names if name not in entries]
-    unexpected = [name for name in entries if name not in active_names and name not in inactive_foreground_names]
+    unexpected = [name for name in entries if name not in active_names and name not in allowed_extra_names]
     if missing or unexpected:
         raise ValueError(
             f"config.{section} must have an entry for each of {active_names} "
             "(template signal parameters, active foregrounds' parameters, then ['P', 'A']); "
             f"missing {missing}, unexpected {unexpected} (entries for registered-but-inactive "
-            f"foregrounds are allowed: {sorted(inactive_foreground_names)})"
+            f"foregrounds and the signal's other parametrization are allowed: {sorted(allowed_extra_names)})"
         )
 
 
@@ -254,7 +279,9 @@ def _resolve_num_simulations_per_round(spec, num_rounds: int) -> list[int]:
     return [int(spec)] * num_rounds
 
 
-def _compute_simulation_hash(*, template_name: str, priors: dict, frequency_grid: dict, foregrounds: list) -> str:
+def _compute_simulation_hash(
+    *, template_name: str, parametrization: str, priors: dict, frequency_grid: dict, foregrounds: list,
+) -> str:
     """Stable fingerprint of everything that determines what `simulator(theta)` produces.
 
     The template (signal physics), the joint prior (which parameters exist
@@ -264,11 +291,13 @@ def _compute_simulation_hash(*, template_name: str, priors: dict, frequency_grid
     `(theta, x)` pair. Training hyperparameters, storage layout, and
     run-naming deliberately do not feed into this -- they change how a
     posterior is fit to the simulations, not what the simulations are.
+    The parametrization enters only when it isn't the default, so runs made
+    before parametrizations existed keep their hash.
     """
-    payload = json.dumps(
-        {"template": template_name, "priors": priors, "frequency_grid": frequency_grid, "foregrounds": foregrounds},
-        sort_keys=True,
-    )
+    fields = {"template": template_name, "priors": priors, "frequency_grid": frequency_grid, "foregrounds": foregrounds}
+    if parametrization != DEFAULT_PARAMETRIZATION:
+        fields["parametrization"] = parametrization
+    payload = json.dumps(fields, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 

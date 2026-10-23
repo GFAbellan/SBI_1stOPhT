@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """All posterior plotting -- subcommands sharing config/model/posterior loading.
 
-    plot_results.py corner        --config cfg.yaml --posterior posteriors/posterior_round4.pkl [--compare-mcmc mcmc/nautilus_samples.npz] [--n-samples 50000]
+    plot_results.py corner        --config cfg.yaml --posterior posteriors/posterior_round4.pkl [--compare-mcmc mcmc/nautilus_samples.npz] [--n-samples 50000] [--param-space cosmo|peak]
+    plot_results.py compare       --runs <run_name> <run_name> ... --param-space cosmo|peak [--mcmc-from <run_name> ...] [--labels ...]
     plot_results.py corner-rounds --config cfg.yaml [--rounds 0 1 2 3] [--n-samples 50000]
     plot_results.py loss-curves   --config cfg.yaml [--checkpoint posteriors/inference_round4.pkl] [--round 4]
     plot_results.py signal-bands  --config cfg.yaml [--posterior posteriors/posterior_round4.pkl]
@@ -13,7 +14,16 @@ plot via `plotting.make_corner_plot` -- generically over
 `["P", "A"]` noise parameters) -- with an optional `--compare-mcmc` overlay of a `run_mcmc.py`
 `nautilus_samples.npz` (both posteriors target the *same* shared mock
 observation, see `simulator.generate_or_load_mock_observation`, so the
-overlay is an apples-to-apples comparison). `corner-rounds` instead overlays
+overlay is an apples-to-apples comparison); `--param-space` re-expresses
+both in another parametrization of the signal (e.g. a peak-parametrized
+run's posterior as derived cosmo constraints, see `sbi1opht.derived`).
+`compare` overlays the final-round SBI posteriors of several runs (plus,
+optionally, their Nautilus samples) converted to one common parameter space
+-- e.g. a cosmo-parametrized and a peak-parametrized run fit to the same
+`x_o` (`mock_observation.reuse_from_run`). `--sbi-cut` (corner, corner-rounds, signal-bands, compare) drops SBI samples
+outside a stated range -- e.g. a known spurious mode of the flow -- reporting
+how many it removed (and, with `--sbi-cut-label`, tagging the legend); Nautilus
+samples are never cut. `corner-rounds` instead overlays
 the SBI posteriors from multiple `posterior_round{k}.pkl` checkpoints of the
 *same* run (default: every round), one color per round, with no MCMC --
 useful for visualizing how the posterior contracts round-over-round.
@@ -44,14 +54,16 @@ from __future__ import annotations
 
 import argparse
 import pickle
+import re
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+import torch
 from sbi.analysis import run_sbc
 
 from sbi1opht import config as config_mod
-from sbi1opht import paths, plotting
+from sbi1opht import derived, paths, plotting
 from sbi1opht.frequency_grid import get_frequency_grid
 from sbi1opht.model import SpectralModel
 from sbi1opht.prior import build_prior, prior_ranges
@@ -71,7 +83,11 @@ def _load_posterior(path):
 
 
 def _shared_setup(args):
-    config = config_mod.load_config(args.config)
+    return _setup(args.config)
+
+
+def _setup(config_path):
+    config = config_mod.load_config(config_path)
     model = SpectralModel.from_config(config)
     grid = get_frequency_grid(config)
     device = resolve_device(config.simulator.device)
@@ -87,36 +103,148 @@ def _out_path(run_dir: Path, out_name: str, default_name: str) -> Path:
     return out_dir / (out_name or default_name)
 
 
+def _sbi_label(config, args) -> str:
+    label = "Sequential SBI" if config.training.num_rounds > 1 else "Amortized SBI"
+    return f"{label} ({args.sbi_cut_label})" if args.sbi_cut and args.sbi_cut_label else label
+
+
+def _apply_sbi_cut(samples, names, cuts, label):
+    """Keep only the SBI samples satisfying every `cuts` entry (`"<param>><value>"` or `"<param><<value>"`).
+
+    For removing a known artifact of the trained flow (e.g. a spurious mode)
+    from plots, explicitly: prints the fraction removed. `names` are the
+    sampled-space parameter names, i.e. `samples`' columns.
+    """
+    if not cuts:
+        return samples
+    keep = np.ones(len(samples), dtype=bool)
+    for cut in cuts:
+        match = re.fullmatch(r"\s*(\w+)\s*([<>])\s*(\S+)\s*", cut)
+        if match is None or match.group(1) not in names:
+            raise ValueError(f"--sbi-cut {cut!r}: expected '<param>><value>' or '<param><<value>' with <param> in {names}")
+        column, value = samples[:, names.index(match.group(1))], float(match.group(3))
+        keep &= column > value if match.group(2) == ">" else column < value
+    print(f"--- {label}: --sbi-cut {' '.join(cuts)} keeps {keep.sum()} of {len(samples)} samples ({1 - keep.mean():.2%} removed) ---")
+    return samples[keep]
+
+
+def _final_posterior_samples(config, simulator, run_dir, n_samples):
+    """`n_samples` draws from a run's final-round posterior at its own `x_o`, and that `x_o`."""
+    posterior_path = run_dir / "posteriors" / f"posterior_round{config.training.num_rounds - 1}.pkl"
+    posterior = _load_posterior(posterior_path)
+    x_o, _ = generate_or_load_mock_observation(config, simulator)
+    print(f"--- drawing {n_samples} samples from {posterior_path} (x = x_o) ---")
+    return posterior.sample((n_samples,), x=x_o).detach().cpu().numpy(), x_o
+
+
+def _load_nautilus(run_dir: Path, path="mcmc/nautilus_samples.npz"):
+    """`(samples, weights)` of a `run_mcmc.py` output."""
+    with np.load(_resolve_path(run_dir, path)) as npz:
+        return npz["samples"], np.exp(npz["log_w"])
+
+
+def _converted(label, samples, config, model, space, *, weights=None, n_draws=1, rng=None):
+    """`derived.to_param_space`, reporting how many samples survive a one-to-many conversion."""
+    out = derived.to_param_space(samples, config, model, space, weights=weights, rng=rng, n_draws=n_draws)
+    if space not in ("sampled", model.template.parametrization):
+        print(f"--- {label}: {len(samples)} samples x {n_draws} draw(s) -> {len(out.samples)} in {space!r} space ---")
+    return out
+
+
 def _cmd_corner(args):
     config, model, grid, simulator, run_dir = _shared_setup(args)
-    names, labels = model.param_names, model.param_labels
+    rng = np.random.default_rng(0)
 
     posterior_path = _resolve_path(run_dir, args.posterior)
     posterior = _load_posterior(posterior_path)
-    x_o, theta_fiducial = generate_or_load_mock_observation(config, simulator)
-    fiducials = theta_fiducial.detach().cpu().numpy().reshape(-1).tolist()
+    x_o, _ = generate_or_load_mock_observation(config, simulator)
 
     n_samples = args.n_samples if args.n_samples is not None else config.plotting.n_posterior_samples
     print(f"--- drawing {n_samples} samples from {posterior_path} (x = x_o) ---")
     sbi_samples = posterior.sample((n_samples,), x=x_o).detach().cpu().numpy()
-    sample_sets = [{"label": "Sequential SBI", "samples": sbi_samples, "color": "blue"}]
+    sbi_samples = _apply_sbi_cut(sbi_samples, model.param_names, args.sbi_cut, "SBI")
+    sbi = _converted("SBI", sbi_samples, config, model, args.param_space, n_draws=args.derived_draws, rng=rng)
+    sample_sets = [{"label": _sbi_label(config, args), "samples": sbi.samples, "color": "blue"}]
 
     if args.compare_mcmc is not None:
-        mcmc_path = _resolve_path(run_dir, args.compare_mcmc)
-        print(f"--- overlaying MCMC samples from {mcmc_path} ---")
-        with np.load(mcmc_path) as npz:
-            mcmc_samples, log_w = npz["samples"], npz["log_w"]
-        sample_sets.insert(0, {
-            "label": "Nautilus", "samples": mcmc_samples,
-            "weights": np.exp(log_w), "color": "green",
-        })
+        print(f"--- overlaying MCMC samples from {_resolve_path(run_dir, args.compare_mcmc)} ---")
+        mcmc_samples, mcmc_weights = _load_nautilus(run_dir, args.compare_mcmc)
+        mcmc = _converted(
+            "Nautilus", mcmc_samples, config, model, args.param_space,
+            weights=mcmc_weights, n_draws=args.derived_draws, rng=rng,
+        )
+        sample_sets.insert(0, {"label": "Nautilus", "samples": mcmc.samples, "weights": mcmc.weights, "color": "green"})
 
-    out_path = _out_path(run_dir, args.out_name, "corner.pdf")
+    default_name = "corner.pdf" if args.param_space == "sampled" else f"corner_{args.param_space}.pdf"
+    out_path = _out_path(run_dir, args.out_name, default_name)
     plotting.make_corner_plot(
         sample_sets,
-        names=names, labels=labels,
-        ranges=prior_ranges(config, model),
-        fiducials=fiducials,
+        names=sbi.names, labels=sbi.labels,
+        ranges=sbi.ranges,
+        fiducials=sbi.fiducials,
+        out_path=out_path,
+    )
+    print(f"wrote {out_path}")
+
+
+def _cmd_compare(args):
+    labels = args.labels or args.runs
+    if len(labels) != len(args.runs):
+        raise ValueError(f"--labels needs one entry per --runs entry ({len(args.runs)}), got {len(labels)}")
+    label_of = dict(zip(args.runs, labels))
+    rng = np.random.default_rng(0)
+    run_colors = ["blue", "orange", "purple", "brown", "cyan"]  # no red: that's the fiducial markers
+    mcmc_colors = ["green", "black", "gray"]
+
+    sets, x_o_ref = [], None
+    for i, run in enumerate(args.runs):
+        config, model, grid, simulator, run_dir = _setup(paths.OUTPUTS_DIR / run / "config_used.yaml")
+        n_samples = args.n_samples if args.n_samples is not None else config.plotting.n_posterior_samples
+        samples, x_o = _final_posterior_samples(config, simulator, run_dir, n_samples)
+        samples = _apply_sbi_cut(samples, model.param_names, args.sbi_cut, run)
+        x_o = x_o.detach().cpu()
+        if x_o_ref is None:
+            x_o_ref = x_o
+        elif x_o.shape != x_o_ref.shape or not torch.equal(x_o, x_o_ref):
+            print(f"WARNING: {run}'s x_o differs from {args.runs[0]}'s -- the runs fit different data")
+        converted = _converted(run, samples, config, model, args.param_space, n_draws=args.derived_draws, rng=rng)
+        sets.append(({"label": label_of[run], "color": run_colors[i % len(run_colors)]}, converted))
+    for i, run in enumerate(args.mcmc_from or []):
+        config, model, grid, simulator, run_dir = _setup(paths.OUTPUTS_DIR / run / "config_used.yaml")
+        samples, weights = _load_nautilus(run_dir)
+        converted = _converted(
+            f"Nautilus ({run})", samples, config, model, args.param_space,
+            weights=weights, n_draws=args.derived_draws, rng=rng,
+        )
+        style = {"label": f"Nautilus ({label_of.get(run, run)})", "color": mcmc_colors[i % len(mcmc_colors)]}
+        sets.insert(i, (style, converted))
+
+    # Parameters every set has, in the first run's order; range/fiducial from the first set that has one.
+    reference = sets[len(args.mcmc_from or [])][1]
+    names = [n for n in reference.names if all(n in s.names for _, s in sets)]
+    dropped = sorted({n for _, s in sets for n in s.names} - set(names))
+    if dropped:
+        print(f"--- not shared by every set, left out: {dropped} ---")
+
+    def first_known(name, field):
+        values = [getattr(s, field)[s.names.index(name)] for _, s in sets]
+        if field == "ranges":
+            return next((v for v in values if v[0] is not None), (None, None))
+        return next((v for v in values if v is not None), None)
+
+    sample_sets = []
+    for style, s in sets:
+        columns = [s.names.index(n) for n in names]
+        sample_sets.append({**style, "samples": s.samples[:, columns], "weights": s.weights})
+
+    first_run_dir = paths.OUTPUTS_DIR / args.runs[0]
+    out_path = _out_path(first_run_dir, args.out_name, f"compare_{args.param_space}.pdf")
+    plotting.make_corner_plot(
+        sample_sets,
+        names=names,
+        labels=[reference.labels[reference.names.index(n)] for n in names],
+        ranges=[first_known(n, "ranges") for n in names],
+        fiducials=[first_known(n, "fiducials") for n in names],
         out_path=out_path,
     )
     print(f"wrote {out_path}")
@@ -139,8 +267,10 @@ def _cmd_corner_rounds(args):
         posterior = _load_posterior(posterior_path)
         print(f"--- drawing {n_samples} samples from {posterior_path} (x = x_o) ---")
         samples = posterior.sample((n_samples,), x=x_o).detach().cpu().numpy()
+        samples = _apply_sbi_cut(samples, names, args.sbi_cut, f"round {k}")
         color = cmap(k / max(len(rounds) - 1, 1))
-        sample_sets.append({"label": f"round {k}", "samples": samples, "color": color})
+        label = f"round {k} ({args.sbi_cut_label})" if args.sbi_cut and args.sbi_cut_label else f"round {k}"
+        sample_sets.append({"label": label, "samples": samples, "color": color})
 
     out_path = _out_path(run_dir, args.out_name, "corner_rounds.pdf")
     plotting.make_corner_plot(
@@ -189,6 +319,7 @@ def _cmd_signal_bands(args):
         n_samples = config.plotting.n_posterior_samples
         print(f"--- drawing {n_samples} samples from {posterior_path} (x = x_o) ---")
         posterior_samples = posterior.sample((n_samples,), x=x_o).detach().cpu().numpy()
+        posterior_samples = _apply_sbi_cut(posterior_samples, model.param_names, args.sbi_cut, "SBI")
         default_name = "signal_noise_bands.pdf"
 
     rs_cfg = config.plotting.reconstructed_signal
@@ -271,14 +402,32 @@ def main():
     p_corner.add_argument("--posterior", required=True, help="posterior_round*.pkl, relative to outputs/<run_name>/ unless absolute")
     p_corner.add_argument("--compare-mcmc", default=None, help="run_mcmc.py's nautilus_samples.npz to overlay, relative to outputs/<run_name>/ unless absolute")
     p_corner.add_argument("--n-samples", type=int, default=None, help="Posterior draws (default: config.plotting.n_posterior_samples)")
-    p_corner.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: corner.pdf)")
+    p_corner.add_argument("--param-space", default="sampled", help="Signal parametrization to plot in: 'sampled' (as run), or e.g. 'cosmo'/'peak' to convert (default: sampled)")
+    p_corner.add_argument("--derived-draws", type=int, default=5, help="Candidate draws per sample for one-to-many conversions, e.g. peak -> cosmo (default: 5)")
+    p_corner.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: corner.pdf, or corner_<space>.pdf)")
+    p_corner.add_argument("--sbi-cut", nargs="+", default=None, help="Keep only SBI samples with e.g. 'log10_A_EMRI>-12.75' (several allowed; Nautilus samples are never cut)")
+    p_corner.add_argument("--sbi-cut-label", default=None, help="Optional legend tag for cut SBI samples (default: legend unchanged)")
     p_corner.set_defaults(func=_cmd_corner)
+
+    p_compare = subparsers.add_parser("compare", help="Overlay several runs' final posteriors (and Nautilus samples) in one parameter space")
+    p_compare.add_argument("--runs", nargs="+", required=True, help="Run names under outputs/ (each read via its config_used.yaml)")
+    p_compare.add_argument("--param-space", required=True, help="Signal parametrization to compare in: 'cosmo', 'peak', or 'sampled' (only if all runs share one)")
+    p_compare.add_argument("--mcmc-from", nargs="*", default=None, help="Runs whose mcmc/nautilus_samples.npz to overlay too")
+    p_compare.add_argument("--labels", nargs="+", default=None, help="Legend label per --runs entry (default: the run names)")
+    p_compare.add_argument("--n-samples", type=int, default=None, help="Posterior draws per run (default: each run's config.plotting.n_posterior_samples)")
+    p_compare.add_argument("--derived-draws", type=int, default=5, help="Candidate draws per sample for one-to-many conversions, e.g. peak -> cosmo (default: 5)")
+    p_compare.add_argument("--out-name", default=None, help="Output filename under outputs/<first run>/plots/ (default: compare_<space>.pdf)")
+    p_compare.add_argument("--sbi-cut", nargs="+", default=None, help="Keep only SBI samples with e.g. 'log10_A_EMRI>-12.75' (several allowed; Nautilus samples are never cut)")
+    p_compare.add_argument("--sbi-cut-label", default=None, help="Optional legend tag for cut SBI samples (default: legend unchanged)")
+    p_compare.set_defaults(func=_cmd_compare)
 
     p_corner_rounds = subparsers.add_parser("corner-rounds", help="Corner plot overlaying SBI posteriors from multiple rounds (no MCMC)")
     p_corner_rounds.add_argument("--config", required=True, help="Path to a YAML config (see config/default_config.yaml)")
     p_corner_rounds.add_argument("--rounds", type=int, nargs="+", default=None, help="Round indices to overlay (default: every round, 0..num_rounds-1)")
     p_corner_rounds.add_argument("--n-samples", type=int, default=None, help="Posterior draws per round (default: config.plotting.n_posterior_samples)")
     p_corner_rounds.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: corner_rounds.pdf)")
+    p_corner_rounds.add_argument("--sbi-cut", nargs="+", default=None, help="Keep only SBI samples with e.g. 'log10_A_EMRI>-12.75' (several allowed; Nautilus samples are never cut)")
+    p_corner_rounds.add_argument("--sbi-cut-label", default=None, help="Optional legend tag for cut SBI samples (default: legend unchanged)")
     p_corner_rounds.set_defaults(func=_cmd_corner_rounds)
 
     p_loss = subparsers.add_parser("loss-curves", help="Per-round training/validation loss curves")
@@ -292,6 +441,8 @@ def main():
     p_bands.add_argument("--config", required=True, help="Path to a YAML config (see config/default_config.yaml)")
     p_bands.add_argument("--posterior", default=None, help="posterior_round*.pkl, relative to outputs/<run_name>/ unless absolute (omit to plot only the fiducial/injected spectra)")
     p_bands.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: signal_noise_bands.pdf, or injected_spectra.pdf without --posterior)")
+    p_bands.add_argument("--sbi-cut", nargs="+", default=None, help="Keep only SBI samples with e.g. 'log10_A_EMRI>-12.75' (several allowed; Nautilus samples are never cut)")
+    p_bands.add_argument("--sbi-cut-label", default=None, help="Optional legend tag for cut SBI samples (default: legend unchanged)")
     p_bands.set_defaults(func=_cmd_signal_bands)
 
     p_coverage = subparsers.add_parser("coverage", help="Simulation-based-calibration coverage (z-z) plot, one panel per parameter")

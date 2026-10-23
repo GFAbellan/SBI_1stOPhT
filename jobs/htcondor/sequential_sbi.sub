@@ -4,12 +4,13 @@
 # The merged sequential-NPE generation+training loop (scripts/run_sequential_sbi.py)
 # on one GPU.
 #
-# Usage (from the repo root; both variables are optional):
-#   condor_submit jobs/htcondor/sequential_sbi.sub [config=path/to/config.yaml] [args="<extra run_sequential_sbi.py args>"]
+# Usage (from the repo root; all variables are optional):
+#   condor_submit jobs/htcondor/sequential_sbi.sub [config=path/to/config.yaml] [args="<extra run_sequential_sbi.py args>"] [gpu=A100|H100|V100]
 # Examples:
 #   condor_submit jobs/htcondor/sequential_sbi.sub
 #   condor_submit jobs/htcondor/sequential_sbi.sub config=config/my_run.yaml
 #   condor_submit jobs/htcondor/sequential_sbi.sub config=config/my_run.yaml args="--resume-from-round 3"
+#   condor_submit jobs/htcondor/sequential_sbi.sub config=config/my_run.yaml gpu=H100
 #
 # If the run is interrupted, posteriors/{inference,posterior}_round<k>.pkl are
 # checkpointed after every completed round -- resubmit with the same config and
@@ -17,6 +18,7 @@
 
 config     = $(config:config/default_config.yaml)
 args       = $(args:)
+gpu        = $(gpu:A100)
 
 universe   = vanilla
 executable = jobs/htcondor/run.sh
@@ -26,9 +28,10 @@ getenv     = False
 request_gpus   = 1
 request_cpus   = 8
 request_memory = 64 GB
-# >= 30 GB GPUs (V100-32GB / A100 / H100): the inference object keeps every
-# round's (theta, x) on the training device.
-requirements   = (TARGET.GPUs_GlobalMemoryMb >= 30000)
+# GPU type: A100 by default (plentiful in the pool); pass gpu=H100 (fastest, but
+# only a few, so queues can be long) or gpu=V100. The inference object keeps
+# every round's (theta, x) on the training device, so the GPU needs >= 30 GB.
+requirements   = (TARGET.HasNvidia$(gpu) =?= true)
 
 output = condor-logs/sequential_sbi.$(Cluster).out
 error  = condor-logs/sequential_sbi.$(Cluster).err

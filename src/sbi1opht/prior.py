@@ -51,12 +51,14 @@ def prior_ranges(config, model) -> list[tuple[Optional[float], Optional[float]]]
     to `(None, None)` -- which `MCSamples.setRanges` documents as "assumed
     to be unbounded".
     """
-    ranges = []
-    for name in model.param_names:
-        spec = config.priors[name]
-        low, high = spec.get("low"), spec.get("high")
-        ranges.append((float(low) if low is not None else None, float(high) if high is not None else None))
-    return ranges
+    return [spec_bounds(config.priors[name]) for name in model.param_names]
+
+
+def spec_bounds(spec: Optional[dict]) -> tuple[Optional[float], Optional[float]]:
+    """`(low, high)` of one `config.priors` entry; `(None, None)` for unbounded (`normal`) or absent (`None`) specs."""
+    spec = spec or {}
+    low, high = spec.get("low"), spec.get("high")
+    return float(low) if low is not None else None, float(high) if high is not None else None
 
 
 def build_prior(config, model, *, device=None) -> MultipleIndependent:

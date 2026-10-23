@@ -98,6 +98,36 @@ off means editing only that list. The tabulated spectra live in
 `data/foregrounds/`. To sanity-check the injected spectra before a run:
 `plot_results.py signal-bands --config cfg.yaml` (no `--posterior`).
 
+### Peak parametrization
+
+The bubble-envelope spectrum depends on its three cosmological parameters
+only through two combinations: the frequency and height of its maximum. With
+`template.parametrization: peak` (default `cosmo`), SBI and Nautilus sample
+those two directly, `log10_f_peak` [Hz] and `log10_A_peak` (h^2 Omega_GW at
+the maximum), instead of the thin, sharp-edged line the cosmo posterior lies
+on:
+
+```
+log10 f_peak = log10[a(T) * (f_b/beta) * x_p] + log10(beta/H)
+log10 A_peak = log10[F(T) * delta * S_p]      + 2 log10(kappa alpha/(1+alpha)) - 2 log10(beta/H)
+```
+
+with `a = cosmo.aHovera`, `F = cosmo.Fhsqr` (both via g*(T), g*S(T)), the
+peak at `x_p = f_peak/f_b = (-n1/n2)^(1/a1) = 1.713885` and the shape factor
+there `S_p = 1.308221` (see `templates/bubbles.py`).
+
+Either way, the other coordinates are available as derived constraints
+(`sbi1opht.derived`). Cosmo to peak is exact per sample. Peak to cosmo is
+one-to-many, since any T on the degeneracy line gives the same spectrum: it
+draws `log10_T` uniformly over its prior range, solves for the other two, and
+keeps solutions inside the cosmo prior box. That box comes from the cosmo
+`uniform` entries kept under `priors:` in a peak config. Because the change of
+variables has a constant Jacobian, this reproduces exactly the posterior a
+cosmo run with that box prior would give, provided the peak prior contains
+the posterior. To fit the identical data as an existing run, set
+`mock_observation.reuse_from_run: <run_name>` (its seed, grid and fiducials
+must match).
+
 ## Running
 
 All four scripts are plain `argparse` CLIs -- no interactive prompts, safe to
@@ -136,14 +166,19 @@ python scripts/run_mcmc.py --config config/default_config.yaml [--n-live 2000]
 writing to `outputs/<run_name>/plots/`:
 
 ```bash
-python scripts/plot_results.py corner        --config cfg.yaml --posterior posteriors/posterior_round4.pkl [--compare-mcmc mcmc/nautilus_samples.npz]
+python scripts/plot_results.py corner        --config cfg.yaml --posterior posteriors/posterior_round4.pkl [--compare-mcmc mcmc/nautilus_samples.npz] [--param-space cosmo|peak]
+python scripts/plot_results.py compare       --runs <run_name> <run_name> --param-space cosmo|peak [--mcmc-from <run_name>] [--labels ...]
 python scripts/plot_results.py corner-rounds --config cfg.yaml [--rounds 0 1 2 3]
 python scripts/plot_results.py loss-curves   --config cfg.yaml [--checkpoint posteriors/inference_round4.pkl]
 python scripts/plot_results.py signal-bands  --config cfg.yaml [--posterior posteriors/posterior_round4.pkl]
 python scripts/plot_results.py coverage      --config cfg.yaml [--round 4] [--n-sims 500] [--n-posterior-samples 1000]
 ```
 
-`corner` overlays the SBI and MCMC posteriors (`--compare-mcmc`);
+`corner` overlays the SBI and MCMC posteriors (`--compare-mcmc`), optionally
+re-expressed in another parametrization of the signal (`--param-space`, see
+"Peak parametrization"); `compare` overlays the final-round posteriors of
+several runs (plus, optionally, their Nautilus samples) in one common
+parameter space -- e.g. a cosmo run and a peak run fit to the same `x_o`;
 `corner-rounds` instead overlays the SBI posteriors from multiple rounds of
 the *same* run (default: every round), one color per round and no MCMC --
 useful for visualizing how the posterior contracts round-over-round;

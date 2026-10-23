@@ -46,16 +46,17 @@ FOREGROUND_COLORS = {
 def apply_paper_style() -> None:
     """Apply the LaTeX/serif `rc` styling duplicated across every original notebook.
 
-    Tries `usetex=True` against the user's local TeX install -- added to
-    `PATH` if present, generalizing the notebooks' hard-coded
-    `~/texlive/2025/bin/x86_64-linux` prefix to "if it exists" so this
-    doesn't break on other machines -- and falls back to a plain serif
-    `mathtext` style if rendering a test label raises (no usable TeX
-    install: a failure mode the original notebooks didn't guard against).
+    Tries `usetex=True` against the user's local TeX install -- the newest
+    `~/texlive/<year>/bin/x86_64-linux`, added to `PATH` if present,
+    generalizing the notebooks' hard-coded `~/texlive/2025/...` prefix so
+    this doesn't break on other machines or TeX Live releases -- and falls
+    back to a plain serif `mathtext` style if rendering a test label raises
+    (no usable TeX install: a failure mode the original notebooks didn't
+    guard against).
     """
-    texlive_bin = Path.home() / "texlive" / "2025" / "bin" / "x86_64-linux"
-    if texlive_bin.is_dir() and str(texlive_bin) not in os.environ["PATH"]:
-        os.environ["PATH"] = f"{texlive_bin}:{os.environ['PATH']}"
+    texlive_bins = sorted((Path.home() / "texlive").glob("[0-9][0-9][0-9][0-9]/bin/x86_64-linux"))
+    if texlive_bins and str(texlive_bins[-1]) not in os.environ["PATH"]:
+        os.environ["PATH"] = f"{texlive_bins[-1]}:{os.environ['PATH']}"
 
     try:
         rc("text", usetex=True)
@@ -153,6 +154,8 @@ def make_corner_plot(
     (the template's signal parameters, then each active foreground's, then
     `["P", "A"]`) -- driven generically by `SpectralModel.param_names`/
     `.param_labels`, so a new template or foreground needs no changes here.
+    A `None` fiducial draws no marker for that parameter (e.g. derived
+    parameters without a known true value).
     """
     g = plots.get_subplot_plotter()
     g.settings.legend_fontsize = 22
@@ -187,7 +190,7 @@ def make_corner_plot(
         contour_colors=colors,
         contour_args=[{"lw": 2.0} for _ in colors],
         param_limits=param_limits,
-        markers=list(fiducials) if fiducials is not None else None,
+        markers=None if fiducials is None else {n: v for n, v in zip(names, fiducials) if v is not None},
         marker_args={"color": "red", "lw": 1.2, "ls": "-"},
     )
     for row in g.subplots:
@@ -292,9 +295,9 @@ def plot_signal_noise_bands(
     the fiducial (truth) curve overlaid as a dotted reference and the PLS
     curve (`load_pls_curve`) for context. A fixed foreground (no free
     parameters, e.g. "MBHB") has nothing to reconstruct and is drawn as a
-    single solid line. Foregrounds use one color each (`FOREGROUND_COLORS`);
-    their legend entry labels the central curve only, the dotted fiducial in
-    the same color being implied.
+    single solid line. Foregrounds use one color each (`FOREGROUND_COLORS`).
+    Legend entries label the central curves only (e.g. just
+    `Omega_GW h^2`): every dotted curve is understood to be a fiducial.
 
     `posterior_samples=None` draws only the fiducial (injected) curves -- a
     pre-run sanity check of what the mock observation is built from.
@@ -331,11 +334,10 @@ def plot_signal_noise_bands(
 
     def component(ax, key, **style):
         if draws is None:
-            label = style["label_stub"] if style.get("compact_legend") else f"{style['label_stub']} (fiducial)"
-            ax.loglog(f_np, fid[key], color=style["fiducial_color"], ls=":", lw=1.5, label=label)
+            ax.loglog(f_np, fid[key], color=style["fiducial_color"], ls=":", lw=1.5, label=style["label_stub"])
         else:
             _plot_reconstruction_band(
-                ax, f_np, draws[key], fid[key], central_fn, central_statistic, credible_intervals, **style,
+                ax, f_np, draws[key], fid[key], central_fn, credible_intervals, **style,
             )
 
     f_np = f_t.numpy()
@@ -356,13 +358,13 @@ def plot_signal_noise_bands(
             ax.loglog(f_np, fid[fg.name], color=color, label=f"{fg.display_name} (fixed)")
             continue
         component(
-            ax, fg.name, band_color=color, fiducial_color=color, label_stub=fg.display_name, compact_legend=True,
+            ax, fg.name, band_color=color, fiducial_color=color, label_stub=fg.display_name,
         )
     ax.set_ylim(*ylim)
 
     ax.set_xlabel(r"$f / \mathrm{Hz}$")
     ax.set_ylabel(r"$h^2 \Omega$")
-    ax.legend(loc="upper center", fontsize=9, ncol=2)
+    ax.legend(loc="upper center", fontsize=12, ncol=2)
     if out_path is not None:
         fig.savefig(out_path)
     return fig
@@ -377,8 +379,8 @@ def _spectral_components(model, f_t, theta):
 
 
 def _plot_reconstruction_band(
-    ax, f, draws, fiducial_curve, central_fn, central_statistic, credible_intervals,
-    *, band_color, fiducial_color, label_stub, compact_legend=False,
+    ax, f, draws, fiducial_curve, central_fn, credible_intervals,
+    *, band_color, fiducial_color, label_stub,
 ):
     """One signal, foreground, or noise band: dotted fiducial + central-statistic curve + nested CI fills.
 
@@ -387,8 +389,7 @@ def _plot_reconstruction_band(
     inset's `alpha=0.4` (68%) over `alpha=0.2` (95%) look, generalized to an
     arbitrary number/choice of `credible_intervals`.
     """
-    central_label = label_stub if compact_legend else f"{label_stub} (reconstructed, {central_statistic})"
-    ax.loglog(f, central_fn(draws), color=band_color, label=central_label)
+    ax.loglog(f, central_fn(draws), color=band_color, label=label_stub)
 
     intervals_widest_first = sorted(credible_intervals, reverse=True)
     alphas = np.linspace(0.15, 0.4, len(intervals_widest_first))
@@ -399,8 +400,8 @@ def _plot_reconstruction_band(
 
     # Plotted last so the fiducial (truth) curve renders on top of the
     # reconstructed central curve and CI fills, not hidden behind them.
-    fiducial_label = None if compact_legend else f"{label_stub} (fiducial)"
-    ax.loglog(f, fiducial_curve, color=fiducial_color, ls=":", lw=1.5, label=fiducial_label)
+    # Unlabelled: dotted curves are understood to be the fiducials.
+    ax.loglog(f, fiducial_curve, color=fiducial_color, ls=":", lw=1.5)
 
 
 def compute_coverage(
@@ -471,6 +472,7 @@ def plot_coverage(
     labels: Sequence[str],
     z_max: float = 3.5,
     n_levels: int = 201,
+    max_panels_per_row: int = 5,
     out_path: Optional[Path] = None,
 ):
     """One z-z panel per parameter: nominal credibility vs. empirical coverage, both in `z_p` units.
@@ -494,6 +496,10 @@ def plot_coverage(
     `[0.5/N, 1 - 0.5/N]` before the `z_p` transform so a perfectly-covered
     high credible level reads as a large finite `z_p` (matching this
     plot's natural saturation near `z_max`) rather than diverging.
+
+    Panels sit in one row for up to `max_panels_per_row` parameters and wrap
+    onto two rows beyond that (e.g. 9 parameters -> 5 + 4), so many-parameter
+    models (signal + foregrounds + noise) stay readable.
     """
     z_grid = np.linspace(1e-6, z_max, n_levels)
     nominal_p = 2 * stats.norm.cdf(z_grid) - 1
@@ -511,8 +517,12 @@ def plot_coverage(
     label_fontsize = plt.rcParams["axes.labelsize"]
     annotation_fontsize = 0.72 * label_fontsize
     y_max = 4.0
-    fig, axes = plt.subplots(1, n_params, figsize=(3.2 * n_params, 4.6), sharey=True, squeeze=False)
-    axes = axes[0]
+    n_rows = 1 if n_params <= max_panels_per_row else 2
+    n_cols = -(-n_params // n_rows)
+    fig, axes_grid = plt.subplots(n_rows, n_cols, figsize=(3.2 * n_cols, 4.6 * n_rows), sharey=True, squeeze=False)
+    axes = axes_grid.ravel()[:n_params]
+    for ax in axes_grid.ravel()[n_params:]:
+        ax.set_visible(False)
     for j, ax in enumerate(axes):
         ax.fill_between(z_grid, lower_z[:, j], upper_z[:, j], color="gray", alpha=0.3)
         ax.plot([0, z_max], [0, z_max], color="green", ls="--", lw=1.5)
@@ -537,12 +547,17 @@ def plot_coverage(
             )
         ax.set_xlim(0, z_max)
         ax.set_ylim(0, y_max)
-        ax.set_xlabel(r"nominal credibility ($z_p$)")
+        # x label only where no panel sits below; y label on each row's first panel.
+        if j + n_cols >= n_params:
+            ax.set_xlabel(r"nominal credibility ($z_p$)")
         ax.set_title(f"${labels[j]}$")
-        if j > 0:
+        if j % n_cols == 0:
+            ax.set_ylabel(r"empirical coverage ($z_p$)")
+        else:
             ax.tick_params(labelleft=False)
-    axes[0].set_ylabel(r"empirical coverage ($z_p$)")
-    fig.subplots_adjust(left=0.07, right=0.99, bottom=0.13, top=0.86, wspace=0.05)
+    fig.subplots_adjust(
+        left=0.07, right=0.99, bottom=0.13 / n_rows, top=1 - 0.14 / n_rows, wspace=0.05, hspace=0.35,
+    )
     if out_path is not None:
         fig.savefig(out_path)
     return fig

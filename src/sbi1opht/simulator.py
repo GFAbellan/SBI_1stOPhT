@@ -52,6 +52,7 @@ only to reproduce/compare against historical results.
 """
 from __future__ import annotations
 
+import math
 import warnings
 from typing import Optional
 
@@ -59,6 +60,7 @@ import h5py
 import torch
 from tqdm.auto import tqdm
 
+from . import config as config_mod
 from . import constants, noise, paths
 from .frequency_grid import FrequencyGrid, coarse_grain
 from .model import SpectralModel
@@ -219,6 +221,13 @@ def generate_or_load_mock_observation(config, simulator: Simulator):
     mock observation under this `run_name` was built from a different seed or
     fiducials -- or a different set of parameters, e.g. after enabling
     foregrounds -- than the active config (most likely a stale `run_name` reuse).
+
+    With `config.mock_observation.reuse_from_run` set, `x_o` is copied from
+    that run's `mock_observation.h5` instead of simulated (after checking it
+    describes the same data, see `_reused_mock_observation`), so runs in
+    different parametrizations fit the *identical* realization. Simulating
+    it again from the same seed would not guarantee that: the GPU RNG stream
+    can differ across GPU models and torch versions.
     """
     names = simulator.model.param_names
     theta_fiducial = torch.tensor([[float(config.fiducials[name]) for name in names]], dtype=torch.float32)
@@ -229,22 +238,63 @@ def generate_or_load_mock_observation(config, simulator: Simulator):
             x_o = torch.as_tensor(fh["x_o"][...], dtype=torch.float32)
             stored_theta = torch.as_tensor(fh["theta_fiducial"][...], dtype=torch.float32)
             stored_seed = int(fh.attrs["seed"])
+            stored_source = fh.attrs.get("reused_from_run", "")
         same_theta = stored_theta.shape == theta_fiducial.shape and torch.allclose(stored_theta, theta_fiducial)
-        if stored_seed != int(config.mock_observation.seed) or not same_theta:
+        same_source = stored_source == (config.mock_observation.reuse_from_run or "")
+        if stored_seed != int(config.mock_observation.seed) or not same_theta or not same_source:
             raise ValueError(
-                f"{path} holds a mock observation built from a different seed/fiducials "
+                f"{path} holds a mock observation built from a different seed/fiducials/source run "
                 f"than the active config (seed {stored_seed} vs {config.mock_observation.seed}; "
-                f"theta_fiducial {stored_theta.tolist()} vs {theta_fiducial.tolist()}). "
+                f"theta_fiducial {stored_theta.tolist()} vs {theta_fiducial.tolist()}; "
+                f"reused_from_run {stored_source!r} vs {config.mock_observation.reuse_from_run!r}). "
                 "Delete it, or pick a different run_name, to regenerate from the new config."
             )
         return x_o.to(simulator.device), stored_theta.to(simulator.device)
 
-    generator = torch.Generator(device=simulator.device).manual_seed(int(config.mock_observation.seed))
-    x_o = simulator(theta_fiducial, generator=generator)
+    if config.mock_observation.reuse_from_run is not None:
+        x_o = _reused_mock_observation(config, names).to(simulator.device)
+    else:
+        generator = torch.Generator(device=simulator.device).manual_seed(int(config.mock_observation.seed))
+        x_o = simulator(theta_fiducial, generator=generator)
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with h5py.File(path, "w") as fh:
         fh.create_dataset("x_o", data=x_o.detach().cpu().numpy())
         fh.create_dataset("theta_fiducial", data=theta_fiducial.numpy())
         fh.attrs["seed"] = int(config.mock_observation.seed)
+        if config.mock_observation.reuse_from_run is not None:
+            fh.attrs["reused_from_run"] = config.mock_observation.reuse_from_run
     return x_o, theta_fiducial.to(simulator.device)
+
+
+def _reused_mock_observation(config, names: list[str]) -> torch.Tensor:
+    """`x_o` of run `config.mock_observation.reuse_from_run`, after checking it describes the same data.
+
+    That run's seed, frequency grid, foregrounds, and fiducials must match
+    the active config's -- fiducials compared in the active parametrization
+    (`names`), which `config.load_config` derives for the other run where
+    needed (e.g. its peak fiducials from its cosmo ones).
+    """
+    source_dir = paths.OUTPUTS_DIR / config.mock_observation.reuse_from_run
+    source = config_mod.load_config(source_dir / "config_used.yaml")
+    mismatches = [
+        field for field in ("mock_observation.seed", "frequency_grid", "foregrounds")
+        if _nested_attr(source, field) != _nested_attr(config, field)
+    ]
+    for name in names:
+        theirs = source.fiducials.get(name)
+        if theirs is None or not math.isclose(theirs, config.fiducials[name], rel_tol=1e-9, abs_tol=1e-9):
+            mismatches.append(f"fiducials[{name!r}] ({config.fiducials[name]} vs {theirs})")
+    if mismatches:
+        raise ValueError(
+            f"mock_observation.reuse_from_run={config.mock_observation.reuse_from_run!r} "
+            f"describes different data than the active config: {mismatches}"
+        )
+    with h5py.File(source_dir / "mock_observation.h5", "r") as fh:
+        return torch.as_tensor(fh["x_o"][...], dtype=torch.float32)
+
+
+def _nested_attr(obj, dotted: str):
+    for attr in dotted.split("."):
+        obj = getattr(obj, attr)
+    return obj

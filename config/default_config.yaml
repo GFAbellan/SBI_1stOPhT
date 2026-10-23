@@ -7,13 +7,25 @@
 # config is written to `outputs/<run_name>/config_used.yaml` by every run, so
 # results stay reproducible even if you later edit this file.
 
-run_name: "bubble_env_WIDE_binNonUnif_4rounds_800ksims_linear"   # namespaces outputs/<run_name>/...
+run_name: "bubble_env_cosmo_wide_4rounds_800ksims_linear"   # namespaces outputs/<run_name>/...
 
 # Which 1stOPhT signal template to fit. Must be a name registered
 # in sbi1opht.templates.TEMPLATE_REGISTRY -- "bubble_envelope" is the only one
 # today; adding e.g. "sound_wave" later requires no changes here beyond the name.
 template:
   name: "bubble_envelope"
+  # Which coordinates SBI/Nautilus sample the signal in (same spectrum either way):
+  #   "cosmo" (default): log10_T, log10_betaH, log10_kappaAlphaBlob -- only two
+  #     combinations reach the spectrum, so their posterior is a thin line.
+  #   "peak": log10_f_peak [Hz], log10_A_peak (h^2 Omega_GW at the maximum),
+  #     the two combinations the data constrain:
+  #       log10 f_peak = log10[aHovera(T) * 0.64 * 1.713885] + log10 betaH
+  #       log10 A_peak = log10[Fhsqr(T) * 0.03 * 1.308221] + 2 log10 kappaAlphaBlob - 2 log10 betaH
+  # The other coordinates are available as derived constraints
+  # (`plot_results.py corner --param-space ...` / `compare`): cosmo -> peak is
+  # exact per sample; peak -> cosmo draws log10_T over its uniform prior below
+  # and keeps solutions inside the cosmo box (exact under that box prior).
+  parametrization: "cosmo"
 
 # Astrophysical foregrounds: additive h^2 Omega_fg(f; theta_fg) contributions,
 # summed with the signal into the stochastic sky signal before the
@@ -47,7 +59,9 @@ frequency_grid:
 
 # Mock-observation truth values x_o is generated at -- the current pipeline's fiducials.
 # Needs an entry for every template parameter, every active foreground
-# parameter, and P, A (see model.SpectralModel.param_names).
+# parameter, and P, A (see model.SpectralModel.param_names). With
+# parametrization "peak", log10_f_peak/log10_A_peak may be omitted: they are
+# derived from the cosmo fiducials below (which then also mark the derived plots).
 fiducials:
   log10_T: 2.0                        # T_* = 100 GeV
   log10_betaH: 1.6989700043360187     # beta_*/H_* = 50
@@ -62,6 +76,7 @@ fiducials:
 
 mock_observation:
   seed: 1234   # fixes the noise realization -- the ONE shared x_o every script targets (see simulator.generate_or_load_mock_observation)
+  # reuse_from_run: "<run_name>"   # copy that run's x_o instead of simulating (same data across parametrizations; seed/grid/fiducials must match)
 
 # Joint prior over the template parameters, the active foreground parameters,
 # and P, A (key order doesn't matter). The commented-out signal block below is
@@ -75,6 +90,11 @@ priors:
   log10_T:              {dist: uniform, low: -1.0, high: 5.0}
   log10_betaH:          {dist: uniform, low: 1.0,  high: 4.0}
   log10_kappaAlphaBlob: {dist: uniform, low: -3.0, high: 0.0}
+  # Peak parametrization (sampled when parametrization: "peak"; with "cosmo",
+  # only used as plot ranges for derived peak constraints). With "peak", the
+  # cosmo uniform boxes above stay the target prior of the derived cosmo constraints.
+#  log10_f_peak:         {dist: uniform, low: -4.5, high: -0.5}
+#  log10_A_peak:         {dist: uniform, low: -13.0, high: -9.0}   # detectable (PLS) and realistic amplitudes
   # Foreground amplitudes: Gaussian priors of Table I of arXiv:2607.15219 (mean = fiducial)
   log10_A_WD:    {dist: normal, loc: -7.84,  scale: 0.21}
   log10_A_SOBHB: {dist: normal, loc: -12.38, scale: 0.34}
@@ -88,7 +108,7 @@ simulator:
   simulation_batch_size: 4096   # GPU-throughput knob, decoupled from storage.batch_size
 
 storage:
-  batch_size: 64        # rows per stored batch_*.h5 file
+  batch_size: 4096      # rows per stored batch_*.h5 file (large: many small files are slow on shared filesystems)
   compression: "gzip"
 
 # Sequential-SNPE details.
