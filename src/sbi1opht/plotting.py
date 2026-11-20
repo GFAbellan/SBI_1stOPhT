@@ -117,17 +117,63 @@ def _weighted_credible_range(sample_sets, param_idx, *, pct=0.5, pad_frac=0.5):
         w = s.get("weights")
         values.append(v)
         weights.append(np.ones(len(v)) if w is None else np.asarray(w))
-    values = np.concatenate(values)
-    weights = np.concatenate(weights)
+    lo, hi = _weighted_quantiles(np.concatenate(values), np.concatenate(weights), [pct / 100.0, 1.0 - pct / 100.0])
 
+    pad = pad_frac * (hi - lo)
+    return lo - pad, hi + pad
+
+
+def _weighted_quantiles(values, weights, qs):
     order = np.argsort(values)
     values, weights = values[order], weights[order]
     cum_weights = np.cumsum(weights) - 0.5 * weights
     cum_weights /= weights.sum()
-    lo, hi = np.interp([pct / 100.0, 1.0 - pct / 100.0], cum_weights, values)
+    return np.interp(qs, cum_weights, values)
 
-    pad = pad_frac * (hi - lo)
-    return lo - pad, hi + pad
+
+def drop_outliers(samples, weights=None, *, names=None, label="samples", pct=0.5, width_factor=1.0, max_frac=0.01):
+    """Remove far, isolated samples that would distort getdist's density estimates.
+
+    getdist picks its kernel smoothing width from each parameter's sample
+    spread, so a handful of samples far from the bulk inflates every contour
+    of that parameter. For example, 0.2% of an SBI posterior's `P` samples
+    landed at 5-25 against a bulk of 15.05 +- 0.02, which made the 2D
+    contours about as wide as the outliers' spread. Per parameter, a sample
+    counts as an outlier when it lies more than `width_factor` times the
+    central range `[pct, 100 - pct]` percentiles beyond either end of that
+    range. Samples that are outliers in any parameter are dropped, but only
+    if together they carry less than `max_frac` of the total weight;
+    otherwise the far samples are a real feature of the posterior and
+    everything is kept (with a warning).
+
+    Returns `(samples, weights)` with the outliers removed (`weights` stays
+    `None` if it was `None`) and prints what it removed.
+    """
+    samples = np.asarray(samples)
+    w = np.ones(len(samples)) if weights is None else np.asarray(weights, dtype=float)
+    names = list(names) if names is not None else [str(i) for i in range(samples.shape[1])]
+    outlier = np.zeros(len(samples), dtype=bool)
+    per_param = {}
+    for idx, name in enumerate(names):
+        v = samples[:, idx]
+        lo, hi = _weighted_quantiles(v, w, [pct / 100.0, 1.0 - pct / 100.0])
+        margin = width_factor * (hi - lo)
+        far = (v < lo - margin) | (v > hi + margin)
+        if far.any():
+            per_param[name] = int(far.sum())
+            outlier |= far
+    if not outlier.any():
+        return samples, weights
+    frac = w[outlier].sum() / w.sum()
+    detail = ", ".join(f"{n} ({k})" for n, k in per_param.items())
+    if frac >= max_frac:
+        print(f"--- {label}: {outlier.sum()} far samples ({100 * frac:.2f}% of weight) in {detail}: "
+              f"above the {100 * max_frac:g}% outlier cap, kept ---")
+        return samples, weights
+    print(f"--- {label}: dropped {outlier.sum()} of {len(samples)} samples ({100 * frac:.3f}% of weight) "
+          f"as outliers in {detail} ---")
+    keep = ~outlier
+    return samples[keep], (None if weights is None else np.asarray(weights)[keep])
 
 
 def make_corner_plot(
@@ -137,7 +183,10 @@ def make_corner_plot(
     labels: Sequence[str],
     ranges: Sequence[tuple[Optional[float], Optional[float]]],
     fiducials: Optional[Sequence[float]] = None,
+    limits: Optional[Sequence[Optional[tuple[float, float]]]] = None,
+    inset_text: Optional[str] = None,
     legend_loc=(0.6, 0.8),
+    drop_far_outliers: bool = True,
     out_path: Optional[Path] = None,
 ):
     """`getdist` triangle/corner plot over one or more sample sets.
@@ -155,8 +204,19 @@ def make_corner_plot(
     `["P", "A"]`) -- driven generically by `SpectralModel.param_names`/
     `.param_labels`, so a new template or foreground needs no changes here.
     A `None` fiducial draws no marker for that parameter (e.g. derived
-    parameters without a known true value).
+    parameters without a known true value). `limits`, if given, fixes each
+    axis range (`None` entries fall back to the automatic choice below).
+    `inset_text` (e.g. a LaTeX `tabular`) is written in the empty upper-right
+    triangle, below the legend. `drop_far_outliers` (default on) first removes,
+    from each set, the rare samples far from the bulk that would otherwise
+    inflate getdist's smoothing (see `drop_outliers`).
     """
+    if drop_far_outliers:
+        cleaned = []
+        for s in sample_sets:
+            samples, weights = drop_outliers(s["samples"], s.get("weights"), names=names, label=s["label"])
+            cleaned.append({**s, "samples": samples, "weights": weights})
+        sample_sets = cleaned
     g = plots.get_subplot_plotter()
     g.settings.legend_fontsize = 22
     g.settings.axes_fontsize = 16
@@ -177,10 +237,19 @@ def make_corner_plot(
         for s in sample_sets
     ]
     colors = [s.get("color", "blue") for s in sample_sets]
-    param_limits = {name: r for name, r in zip(names, ranges) if r[0] is not None and r[1] is not None}
+    param_limits = {}
     for idx, (name, r) in enumerate(zip(names, ranges)):
+        credible = _weighted_credible_range(sample_sets, idx)
         if r[0] is None and r[1] is None:
-            param_limits[name] = _weighted_credible_range(sample_sets, idx)
+            param_limits[name] = credible
+        elif r[0] is not None and r[1] is not None:
+            # A bounded (uniform) prior's full range, unless the posterior is far
+            # narrower -- e.g. a peak parameter, ~0.03 dex wide in a 4-dex box --
+            # in which case zoom in (never past the prior edges).
+            zoom = credible[1] - credible[0] < 0.25 * (r[1] - r[0])
+            param_limits[name] = (max(r[0], credible[0]), min(r[1], credible[1])) if zoom else r
+        if limits is not None and limits[idx] is not None:
+            param_limits[name] = limits[idx]
     g.triangle_plot(
         mc_samples,
         legend_labels=[s["label"] for s in sample_sets],
@@ -206,6 +275,8 @@ def make_corner_plot(
         for line in g.legend.get_lines():
             line.set_linewidth(4.0)
 
+    if inset_text is not None:
+        g.fig.text(0.62, 0.66, inset_text, ha="left", va="top", fontsize=20)
     if out_path is not None:
         g.export(str(out_path))
     return g
@@ -517,12 +588,7 @@ def plot_coverage(
     label_fontsize = plt.rcParams["axes.labelsize"]
     annotation_fontsize = 0.72 * label_fontsize
     y_max = 4.0
-    n_rows = 1 if n_params <= max_panels_per_row else 2
-    n_cols = -(-n_params // n_rows)
-    fig, axes_grid = plt.subplots(n_rows, n_cols, figsize=(3.2 * n_cols, 4.6 * n_rows), sharey=True, squeeze=False)
-    axes = axes_grid.ravel()[:n_params]
-    for ax in axes_grid.ravel()[n_params:]:
-        ax.set_visible(False)
+    fig, axes, n_rows, n_cols = _panel_grid(n_params, max_panels_per_row)
     for j, ax in enumerate(axes):
         ax.fill_between(z_grid, lower_z[:, j], upper_z[:, j], color="gray", alpha=0.3)
         ax.plot([0, z_max], [0, z_max], color="green", ls="--", lw=1.5)
@@ -555,9 +621,78 @@ def plot_coverage(
             ax.set_ylabel(r"empirical coverage ($z_p$)")
         else:
             ax.tick_params(labelleft=False)
+    _finish_panel_grid(fig, n_rows)
+    if out_path is not None:
+        fig.savefig(out_path)
+    return fig
+
+
+def _panel_grid(n_params: int, max_panels_per_row: int):
+    """`(fig, axes, n_rows, n_cols)`: one shared-y panel per parameter, wrapped onto two rows beyond `max_panels_per_row`."""
+    n_rows = 1 if n_params <= max_panels_per_row else 2
+    n_cols = -(-n_params // n_rows)
+    fig, axes_grid = plt.subplots(n_rows, n_cols, figsize=(3.2 * n_cols, 4.6 * n_rows), sharey=True, squeeze=False)
+    for ax in axes_grid.ravel()[n_params:]:
+        ax.set_visible(False)
+    return fig, axes_grid.ravel()[:n_params], n_rows, n_cols
+
+
+def _finish_panel_grid(fig, n_rows: int) -> None:
     fig.subplots_adjust(
         left=0.07, right=0.99, bottom=0.13 / n_rows, top=1 - 0.14 / n_rows, wspace=0.05, hspace=0.35,
     )
+
+
+def plot_sbc_histograms(
+    ranks: np.ndarray,
+    num_posterior_samples: int,
+    *,
+    names: Sequence[str],
+    labels: Sequence[str],
+    n_bins: int = 20,
+    band_level: float = 0.99,
+    max_panels_per_row: int = 5,
+    out_path: Optional[Path] = None,
+):
+    """One simulation-based-calibration rank histogram per parameter (Talts et al. 2018).
+
+    `ranks`: `(N, n_params)`, see `compute_coverage` -- for each of `N`
+    calibration trials, the number of the `num_posterior_samples` posterior
+    samples lying *below* the true parameter value. For a calibrated posterior
+    the ranks are uniform: every one of the `n_bins` bins expects `N / n_bins`
+    counts, with Binomial(N, 1/n_bins) scatter -- drawn as the gray
+    `band_level` band around the dashed expectation. Unlike the coverage
+    (z-z) plot, which only tests interval widths, the shape here also shows
+    bias:
+
+    - excess at high ranks (truth above most posterior samples): posterior
+      biased *low*; excess at low ranks: biased *high*;
+    - U shape (too many extreme ranks): overconfident (too narrow);
+    - inverted-U shape: underconfident (too wide).
+    """
+    n_trials, n_params = ranks.shape
+    edges = np.linspace(0, num_posterior_samples, n_bins + 1)
+    expected = n_trials / n_bins
+    low, high = stats.binom.interval(band_level, n_trials, 1.0 / n_bins)
+
+    fig, axes, n_rows, n_cols = _panel_grid(n_params, max_panels_per_row)
+    for j, ax in enumerate(axes):
+        counts, _ = np.histogram(ranks[:, j], bins=edges)
+        ax.axhspan(low, high, color="gray", alpha=0.3)
+        ax.axhline(expected, color="green", ls="--", lw=1.5)
+        # Translucent fill so the gray band stays visible underneath; solid outline on top.
+        ax.stairs(counts, edges, fill=True, color="red", alpha=0.35, lw=0)
+        ax.stairs(counts, edges, color="darkred", lw=1.2)
+        ax.set_xlim(0, num_posterior_samples)
+        ax.set_ylim(0, 2.2 * expected)
+        if j + n_cols >= n_params:
+            ax.set_xlabel("rank")
+        ax.set_title(f"${labels[j]}$")
+        if j % n_cols == 0:
+            ax.set_ylabel("count")
+        else:
+            ax.tick_params(labelleft=False)
+    _finish_panel_grid(fig, n_rows)
     if out_path is not None:
         fig.savefig(out_path)
     return fig

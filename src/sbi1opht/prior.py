@@ -61,6 +61,19 @@ def spec_bounds(spec: Optional[dict]) -> tuple[Optional[float], Optional[float]]
     return float(low) if low is not None else None, float(high) if high is not None else None
 
 
+def spec_plot_limits(spec: Optional[dict], n_sigma: float = 5.0) -> Optional[tuple[float, float]]:
+    """Axis limits spanning one `config.priors` entry: a `uniform`'s bounds, a `normal`'s `loc +- n_sigma * scale`.
+
+    `None` for an absent spec (e.g. a derived parameter with no prior in the config).
+    """
+    if spec is None:
+        return None
+    if spec["dist"] == "uniform":
+        return float(spec["low"]), float(spec["high"])
+    loc, scale = float(spec["loc"]), float(spec["scale"])
+    return loc - n_sigma * scale, loc + n_sigma * scale
+
+
 def build_prior(config, model, *, device=None) -> MultipleIndependent:
     """Build the joint prior over `model.param_names` (a `model.SpectralModel`), on `device`.
 

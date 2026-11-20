@@ -18,6 +18,7 @@ Usage (cluster-launchable, no interactive prompts):
 from __future__ import annotations
 
 import argparse
+import time
 
 import nautilus
 import numpy as np
@@ -121,6 +122,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True, help="Path to a YAML config (see config/default_config.yaml)")
     parser.add_argument("--n-live", type=int, default=2000, help="nautilus.Sampler n_live (default: 2000)")
+    parser.add_argument("--seed", type=int, default=None, help="nautilus.Sampler seed, for reproducible runs (default: random)")
     args = parser.parse_args()
 
     config = config_mod.load_config(args.config)
@@ -141,14 +143,22 @@ def main():
     log_likelihood = _make_log_likelihood(model, grid.f_eval, x_o)
 
     print(f"--- launching nautilus.Sampler(n_live={args.n_live}) over {param_names} ---")
-    sampler = nautilus.Sampler(prior, log_likelihood, n_live=args.n_live)
+    sampler = nautilus.Sampler(prior, log_likelihood, n_live=args.n_live, seed=args.seed)
+    start = time.time()
     sampler.run(verbose=True)
+    wall_time = time.time() - start
     samples, log_w, log_l = sampler.posterior()
+    # Cost and quality of the run, saved with the samples to compare sampler settings.
+    run_info = {
+        "n_live": args.n_live, "n_like": int(sampler.n_like), "log_z": float(sampler.log_z),
+        "n_eff": float(sampler.n_eff), "wall_time_s": wall_time,
+    }
+    print(f"--- {run_info} ---")
 
     mcmc_dir = run_dir / "mcmc"
     mcmc_dir.mkdir(parents=True, exist_ok=True)
     out_path = mcmc_dir / "nautilus_samples.npz"
-    np.savez(out_path, samples=samples, log_w=log_w, log_l=log_l, param_names=np.array(param_names))
+    np.savez(out_path, samples=samples, log_w=log_w, log_l=log_l, param_names=np.array(param_names), **run_info)
     print(f"\nwrote {samples.shape[0]} samples -> {out_path}")
 
 

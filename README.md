@@ -167,11 +167,12 @@ writing to `outputs/<run_name>/plots/`:
 
 ```bash
 python scripts/plot_results.py corner        --config cfg.yaml --posterior posteriors/posterior_round4.pkl [--compare-mcmc mcmc/nautilus_samples.npz] [--param-space cosmo|peak]
-python scripts/plot_results.py compare       --runs <run_name> <run_name> --param-space cosmo|peak [--mcmc-from <run_name>] [--labels ...]
+python scripts/plot_results.py compare       [--runs <run_name> ...] [--mcmc-from <run_name> ...] --param-space cosmo|peak [--labels ...] [--mcmc-labels ...]
 python scripts/plot_results.py corner-rounds --config cfg.yaml [--rounds 0 1 2 3]
 python scripts/plot_results.py loss-curves   --config cfg.yaml [--checkpoint posteriors/inference_round4.pkl]
 python scripts/plot_results.py signal-bands  --config cfg.yaml [--posterior posteriors/posterior_round4.pkl]
 python scripts/plot_results.py coverage      --config cfg.yaml [--round 4] [--n-sims 500] [--n-posterior-samples 1000]
+python scripts/plot_results.py sbc-histogram --config cfg.yaml [--round 4] [--n-sims 500] [--n-posterior-samples 1000] [--n-bins 20] [--band-level 0.99]
 ```
 
 `corner` overlays the SBI and MCMC posteriors (`--compare-mcmc`), optionally
@@ -194,7 +195,11 @@ simulation-based-calibration test (`sbi.analysis.run_sbc`) against `--n-sims`
 fresh `(theta, x)` pairs drawn from `--round`'s own training proposal (the
 prior for round 0; `posterior_{round-1}.set_default_x(x_o)` for any later
 round) and plots one z-z/coverage panel per parameter, with a Jeffreys
-credible band.
+credible band. `sbc-histogram` runs the same calibration test but plots the
+rank histograms themselves (Talts et al. 2018), one panel per parameter,
+against the flat expectation and its binomial band: a slope or one-sided
+excess reveals a biased posterior, a U (inverted-U) shape an over-
+(under-)confident one.
 `--posterior`/`--compare-mcmc`/`--checkpoint` paths resolve relative to
 `outputs/<run_name>/`.
 

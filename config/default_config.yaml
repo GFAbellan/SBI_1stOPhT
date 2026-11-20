@@ -124,19 +124,33 @@ training:
   max_num_epochs: 200
   training_batch_size: 256
   show_train_summary: true
+  # Normalizing flow of sbi.utils.posterior_nn: model_type "nsf" (neural spline
+  # flow), "maf", "mdn", "made", ...; hidden_features/num_transforms size it.
   density_estimator: {model_type: "nsf", hidden_features: 64, num_transforms: 3}
-  # "online_normalizer" (default, see sequential_npe.OnlineNormalizer) is what
-  # the active pipeline settled on; "linear"/"mlp"/"identity" are documented
-  # alternatives (sequential_npe.build_embedding_net).
+  # Compresses x before the flow (sequential_npe.build_embedding_net):
+  #   "linear"            -- running-mean/std normalizer + one linear layer to output_dim
+  #   "mlp"               -- normalizer + Linear(128) + ReLU + Linear(output_dim)
+  #   "online_normalizer" -- normalizer only (no compression; output_dim unused)
+  #   "identity"          -- raw x (use_average_std, output_dim unused)
+  # use_average_std: normalize by one std averaged over all bins instead of per bin.
   embedding_net: {type: "linear", use_average_std: false, output_dim: 128}
+  # Optional: reuse run <run_name>'s stored round-0 (prior) simulations, so only
+  # the rest of num_simulations_per_round[0] is simulated anew. May be this
+  # run's own name, to extend its bank in place (e.g. 500k -> 1M). The source
+  # must share template, parametrization, priors, grid and foregrounds (checked).
+  round0_simulations_from: null
+  # Optional: where the training data live. null = the training device
+  # (fastest); "cpu" keeps them in system memory and moves one batch at a time
+  # to the GPU -- needed once they outgrow GPU memory (~1M sims on a 40 GB A100).
+  data_device: null
 
 progress:
   show_simulation_progress: true
   show_training_progress: true
 
 plotting:
-  pls_file: "plis_LISA_new_noise.dat"
-  corner_backend: "getdist"
+  pls_file: "plis_LISA_new_noise.dat"   # power-law-integrated sensitivity curve drawn in signal-bands
+  corner_backend: "getdist"             # currently unused: corner plots always use getdist
   n_posterior_samples: 100000
   reconstructed_signal:
     n_theta_draws: 5000

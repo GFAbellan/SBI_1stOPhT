@@ -113,6 +113,16 @@ class TrainingConfig:
     show_train_summary: bool
     density_estimator: DensityEstimatorConfig
     embedding_net: EmbeddingNetConfig
+    # Run whose stored round-0 (prior) simulations seed this run's round 0, so
+    # only the remaining num_simulations_per_round[0] draws are simulated anew
+    # (see sequential_npe.run_sequential_snpe); may be this run itself, to
+    # extend its own bank in place.
+    round0_simulations_from: Optional[str] = None
+    # Where the training data live: None = the training device (fastest);
+    # "cpu" keeps them in system memory, moving one batch at a time to the GPU
+    # -- needed once the data (and sbi's copies of them) outgrow GPU memory,
+    # e.g. ~1M simulations on a 40 GB A100.
+    data_device: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -234,6 +244,8 @@ def _build_config(raw: dict, *, source_path: Optional[Path] = None) -> Config:
             show_train_summary=bool(training_raw["show_train_summary"]),
             density_estimator=DensityEstimatorConfig(**training_raw["density_estimator"]),
             embedding_net=EmbeddingNetConfig(**training_raw["embedding_net"]),
+            round0_simulations_from=training_raw.get("round0_simulations_from"),
+            data_device=training_raw.get("data_device"),
         ),
         progress=ProgressConfig(**raw["progress"]),
         plotting=PlottingConfig(

@@ -2,11 +2,12 @@
 """All posterior plotting -- subcommands sharing config/model/posterior loading.
 
     plot_results.py corner        --config cfg.yaml --posterior posteriors/posterior_round4.pkl [--compare-mcmc mcmc/nautilus_samples.npz] [--n-samples 50000] [--param-space cosmo|peak]
-    plot_results.py compare       --runs <run_name> <run_name> ... --param-space cosmo|peak [--mcmc-from <run_name> ...] [--labels ...]
+    plot_results.py compare       [--runs <run_name> ...] [--mcmc-from <run_name> ...] --param-space cosmo|peak [--labels ...] [--mcmc-labels ...]
     plot_results.py corner-rounds --config cfg.yaml [--rounds 0 1 2 3] [--n-samples 50000]
     plot_results.py loss-curves   --config cfg.yaml [--checkpoint posteriors/inference_round4.pkl] [--round 4]
     plot_results.py signal-bands  --config cfg.yaml [--posterior posteriors/posterior_round4.pkl]
     plot_results.py coverage      --config cfg.yaml [--round 4] [--n-sims 500] [--n-posterior-samples 1000]
+    plot_results.py sbc-histogram --config cfg.yaml [--round 4] [--n-sims 500] [--n-posterior-samples 1000] [--n-bins 20] [--band-level 0.99]
 
 `corner` draws `posterior.sample((N,), x=x_o)`, builds a `getdist` triangle
 plot via `plotting.make_corner_plot` -- generically over
@@ -40,6 +41,9 @@ calibration test (`sbi.analysis.run_sbc`) against `--n-sims` fresh
 for round 0; `posterior_{round-1}.set_default_x(x_o)` for any later round --
 *not* the bare prior, see `_cmd_coverage`'s comment for why) and plots one
 z-z/coverage panel per parameter (see `plotting.plot_coverage`'s docstring).
+`sbc-histogram` runs the same test but plots the rank histograms themselves
+(`plotting.plot_sbc_histograms`), which also reveal bias, not just over- or
+underconfidence.
 
 `--posterior`/`--compare-mcmc`/`--checkpoint` paths resolve relative to
 `outputs/<run_name>/` (so e.g. `--posterior posteriors/posterior_round4.pkl`
@@ -66,7 +70,7 @@ from sbi1opht import config as config_mod
 from sbi1opht import derived, paths, plotting
 from sbi1opht.frequency_grid import get_frequency_grid
 from sbi1opht.model import SpectralModel
-from sbi1opht.prior import build_prior, prior_ranges
+from sbi1opht.prior import build_prior, prior_ranges, spec_plot_limits
 from sbi1opht.sequential_npe import load_inference_checkpoint
 from sbi1opht.simulator import Simulator, generate_or_load_mock_observation, resolve_device
 
@@ -182,19 +186,29 @@ def _cmd_corner(args):
         names=sbi.names, labels=sbi.labels,
         ranges=sbi.ranges,
         fiducials=sbi.fiducials,
+        inset_text=None if args.inset_file is None else Path(args.inset_file).read_text(),
+        limits=None if args.prior_limits is None else [
+            spec_plot_limits(config.priors.get(name), args.prior_limits) for name in sbi.names
+        ],
+        drop_far_outliers=not args.keep_outliers,
         out_path=out_path,
     )
     print(f"wrote {out_path}")
 
 
 def _cmd_compare(args):
+    mcmc_runs = args.mcmc_from or []
+    if not args.runs and not mcmc_runs:
+        raise ValueError("compare needs at least one of --runs (SBI posteriors) and --mcmc-from (Nautilus samples)")
     labels = args.labels or args.runs
     if len(labels) != len(args.runs):
         raise ValueError(f"--labels needs one entry per --runs entry ({len(args.runs)}), got {len(labels)}")
+    if args.mcmc_labels is not None and len(args.mcmc_labels) != len(mcmc_runs):
+        raise ValueError(f"--mcmc-labels needs one entry per --mcmc-from entry ({len(mcmc_runs)}), got {len(args.mcmc_labels)}")
     label_of = dict(zip(args.runs, labels))
     rng = np.random.default_rng(0)
     run_colors = ["blue", "orange", "purple", "brown", "cyan"]  # no red: that's the fiducial markers
-    mcmc_colors = ["green", "black", "gray"]
+    mcmc_colors = ["green", "black", "gray", "purple", "brown"]
 
     sets, x_o_ref = [], None
     for i, run in enumerate(args.runs):
@@ -209,18 +223,20 @@ def _cmd_compare(args):
             print(f"WARNING: {run}'s x_o differs from {args.runs[0]}'s -- the runs fit different data")
         converted = _converted(run, samples, config, model, args.param_space, n_draws=args.derived_draws, rng=rng)
         sets.append(({"label": label_of[run], "color": run_colors[i % len(run_colors)]}, converted))
-    for i, run in enumerate(args.mcmc_from or []):
+    for i, run in enumerate(mcmc_runs):
         config, model, grid, simulator, run_dir = _setup(paths.OUTPUTS_DIR / run / "config_used.yaml")
         samples, weights = _load_nautilus(run_dir)
         converted = _converted(
             f"Nautilus ({run})", samples, config, model, args.param_space,
             weights=weights, n_draws=args.derived_draws, rng=rng,
         )
-        style = {"label": f"Nautilus ({label_of.get(run, run)})", "color": mcmc_colors[i % len(mcmc_colors)]}
+        label = args.mcmc_labels[i] if args.mcmc_labels else f"Nautilus ({label_of.get(run, run)})"
+        style = {"label": label, "color": mcmc_colors[i % len(mcmc_colors)]}
         sets.insert(i, (style, converted))
 
-    # Parameters every set has, in the first run's order; range/fiducial from the first set that has one.
-    reference = sets[len(args.mcmc_from or [])][1]
+    # Parameters every set has, in the first SBI run's order (else the first
+    # Nautilus set's); range/fiducial from the first set that has one.
+    reference = sets[len(mcmc_runs)][1] if args.runs else sets[0][1]
     names = [n for n in reference.names if all(n in s.names for _, s in sets)]
     dropped = sorted({n for _, s in sets for n in s.names} - set(names))
     if dropped:
@@ -237,7 +253,7 @@ def _cmd_compare(args):
         columns = [s.names.index(n) for n in names]
         sample_sets.append({**style, "samples": s.samples[:, columns], "weights": s.weights})
 
-    first_run_dir = paths.OUTPUTS_DIR / args.runs[0]
+    first_run_dir = paths.OUTPUTS_DIR / (args.runs or mcmc_runs)[0]
     out_path = _out_path(first_run_dir, args.out_name, f"compare_{args.param_space}.pdf")
     plotting.make_corner_plot(
         sample_sets,
@@ -245,6 +261,7 @@ def _cmd_compare(args):
         labels=[reference.labels[reference.names.index(n)] for n in names],
         ranges=[first_known(n, "ranges") for n in names],
         fiducials=[first_known(n, "fiducials") for n in names],
+        drop_far_outliers=not args.keep_outliers,
         out_path=out_path,
     )
     print(f"wrote {out_path}")
@@ -278,6 +295,7 @@ def _cmd_corner_rounds(args):
         names=names, labels=labels,
         ranges=prior_ranges(config, model),
         fiducials=fiducials,
+        drop_far_outliers=not args.keep_outliers,
         out_path=out_path,
     )
     print(f"wrote {out_path}")
@@ -340,9 +358,12 @@ def _cmd_signal_bands(args):
     print(f"wrote {out_path}")
 
 
-def _cmd_coverage(args):
+def _sbc_ranks(args):
+    """Shared by `coverage` and `sbc-histogram`: SBC ranks of `--round`'s posterior over fresh calibration trials.
+
+    Returns `(model, run_dir, ranks)`, `ranks` an `(n_sims, n_params)` array.
+    """
     config, model, grid, simulator, run_dir = _shared_setup(args)
-    names, labels = model.param_names, model.param_labels
 
     round_idx = args.round if args.round is not None else config.training.num_rounds - 1
     posterior_path = run_dir / "posteriors" / f"posterior_round{round_idx}.pkl"
@@ -384,11 +405,26 @@ def _cmd_coverage(args):
         num_posterior_samples=args.n_posterior_samples,
         show_progress_bar=True,
     )
+    return model, run_dir, ranks.detach().cpu().numpy()
 
+
+def _cmd_coverage(args):
+    model, run_dir, ranks = _sbc_ranks(args)
     out_path = _out_path(run_dir, args.out_name, "coverage.pdf")
     plotting.plot_coverage(
-        ranks.detach().cpu().numpy(), args.n_posterior_samples,
-        names=names, labels=labels, out_path=out_path,
+        ranks, args.n_posterior_samples,
+        names=model.param_names, labels=model.param_labels, out_path=out_path,
+    )
+    print(f"wrote {out_path}")
+
+
+def _cmd_sbc_histogram(args):
+    model, run_dir, ranks = _sbc_ranks(args)
+    out_path = _out_path(run_dir, args.out_name, "sbc_histogram.pdf")
+    plotting.plot_sbc_histograms(
+        ranks, args.n_posterior_samples,
+        names=model.param_names, labels=model.param_labels,
+        n_bins=args.n_bins, band_level=args.band_level, out_path=out_path,
     )
     print(f"wrote {out_path}")
 
@@ -403,22 +439,30 @@ def main():
     p_corner.add_argument("--compare-mcmc", default=None, help="run_mcmc.py's nautilus_samples.npz to overlay, relative to outputs/<run_name>/ unless absolute")
     p_corner.add_argument("--n-samples", type=int, default=None, help="Posterior draws (default: config.plotting.n_posterior_samples)")
     p_corner.add_argument("--param-space", default="sampled", help="Signal parametrization to plot in: 'sampled' (as run), or e.g. 'cosmo'/'peak' to convert (default: sampled)")
+    p_corner.add_argument("--inset-file", default=None, help="Text file (e.g. a LaTeX tabular) to print in the plot's empty upper-right corner")
+    p_corner.add_argument("--prior-limits", type=float, nargs="?", const=5.0, default=None, metavar="N_SIGMA",
+                          help="Axis ranges from the priors: uniform bounds, Gaussian mean +- N_SIGMA sigma (default 5)")
     p_corner.add_argument("--derived-draws", type=int, default=5, help="Candidate draws per sample for one-to-many conversions, e.g. peak -> cosmo (default: 5)")
     p_corner.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: corner.pdf, or corner_<space>.pdf)")
     p_corner.add_argument("--sbi-cut", nargs="+", default=None, help="Keep only SBI samples with e.g. 'log10_A_EMRI>-12.75' (several allowed; Nautilus samples are never cut)")
     p_corner.add_argument("--sbi-cut-label", default=None, help="Optional legend tag for cut SBI samples (default: legend unchanged)")
+    p_corner.add_argument("--keep-outliers", action="store_true",
+        help="Keep the rare far samples that are dropped by default because they inflate getdist's contours (see plotting.drop_outliers)")
     p_corner.set_defaults(func=_cmd_corner)
 
     p_compare = subparsers.add_parser("compare", help="Overlay several runs' final posteriors (and Nautilus samples) in one parameter space")
-    p_compare.add_argument("--runs", nargs="+", required=True, help="Run names under outputs/ (each read via its config_used.yaml)")
+    p_compare.add_argument("--runs", nargs="*", default=[], help="Runs whose final-round SBI posterior to overlay (names under outputs/, each read via its config_used.yaml)")
     p_compare.add_argument("--param-space", required=True, help="Signal parametrization to compare in: 'cosmo', 'peak', or 'sampled' (only if all runs share one)")
     p_compare.add_argument("--mcmc-from", nargs="*", default=None, help="Runs whose mcmc/nautilus_samples.npz to overlay too")
     p_compare.add_argument("--labels", nargs="+", default=None, help="Legend label per --runs entry (default: the run names)")
+    p_compare.add_argument("--mcmc-labels", nargs="+", default=None, help="Legend label per --mcmc-from entry (default: 'Nautilus (<run label>)')")
     p_compare.add_argument("--n-samples", type=int, default=None, help="Posterior draws per run (default: each run's config.plotting.n_posterior_samples)")
     p_compare.add_argument("--derived-draws", type=int, default=5, help="Candidate draws per sample for one-to-many conversions, e.g. peak -> cosmo (default: 5)")
-    p_compare.add_argument("--out-name", default=None, help="Output filename under outputs/<first run>/plots/ (default: compare_<space>.pdf)")
+    p_compare.add_argument("--out-name", default=None, help="Output filename under outputs/<first --runs, else --mcmc-from, run>/plots/ (default: compare_<space>.pdf)")
     p_compare.add_argument("--sbi-cut", nargs="+", default=None, help="Keep only SBI samples with e.g. 'log10_A_EMRI>-12.75' (several allowed; Nautilus samples are never cut)")
     p_compare.add_argument("--sbi-cut-label", default=None, help="Optional legend tag for cut SBI samples (default: legend unchanged)")
+    p_compare.add_argument("--keep-outliers", action="store_true",
+        help="Keep the rare far samples that are dropped by default because they inflate getdist's contours (see plotting.drop_outliers)")
     p_compare.set_defaults(func=_cmd_compare)
 
     p_corner_rounds = subparsers.add_parser("corner-rounds", help="Corner plot overlaying SBI posteriors from multiple rounds (no MCMC)")
@@ -428,6 +472,8 @@ def main():
     p_corner_rounds.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: corner_rounds.pdf)")
     p_corner_rounds.add_argument("--sbi-cut", nargs="+", default=None, help="Keep only SBI samples with e.g. 'log10_A_EMRI>-12.75' (several allowed; Nautilus samples are never cut)")
     p_corner_rounds.add_argument("--sbi-cut-label", default=None, help="Optional legend tag for cut SBI samples (default: legend unchanged)")
+    p_corner_rounds.add_argument("--keep-outliers", action="store_true",
+        help="Keep the rare far samples that are dropped by default because they inflate getdist's contours (see plotting.drop_outliers)")
     p_corner_rounds.set_defaults(func=_cmd_corner_rounds)
 
     p_loss = subparsers.add_parser("loss-curves", help="Per-round training/validation loss curves")
@@ -452,6 +498,16 @@ def main():
     p_coverage.add_argument("--n-posterior-samples", type=int, default=1000, help="Posterior samples drawn per calibration trial for ranking (default: 1000)")
     p_coverage.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: coverage.pdf)")
     p_coverage.set_defaults(func=_cmd_coverage)
+
+    p_sbc = subparsers.add_parser("sbc-histogram", help="Simulation-based-calibration rank histograms, one panel per parameter (shows bias as well as over/underconfidence)")
+    p_sbc.add_argument("--config", required=True, help="Path to a YAML config (see config/default_config.yaml)")
+    p_sbc.add_argument("--round", type=int, default=None, help="Round whose posterior to test (default: the final round)")
+    p_sbc.add_argument("--n-sims", type=int, default=500, help="Fresh calibration (theta, x) pairs from the round's training proposal (default: 500)")
+    p_sbc.add_argument("--n-posterior-samples", type=int, default=1000, help="Posterior samples drawn per calibration trial for ranking (default: 1000)")
+    p_sbc.add_argument("--n-bins", type=int, default=20, help="Histogram bins (default: 20, i.e. 25 expected counts/bin for 500 trials)")
+    p_sbc.add_argument("--band-level", type=float, default=0.99, help="Probability content of the gray binomial band expected under calibration (default: 0.99)")
+    p_sbc.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: sbc_histogram.pdf)")
+    p_sbc.set_defaults(func=_cmd_sbc_histogram)
 
     args = parser.parse_args()
     args.func(args)

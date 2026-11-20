@@ -24,7 +24,7 @@ from sbi.inference import SNPE
 from sbi.utils.get_nn_models import posterior_nn
 from torch.utils.tensorboard import SummaryWriter
 
-from . import io_utils
+from . import io_utils, paths
 
 
 class OnlineNormalizer(nn.Module):
@@ -245,9 +245,12 @@ def run_sequential_snpe(
         _fixup_reloaded_summary_writer(inference, run_dir)
 
     for k in range(start_round, num_rounds):
+        theta_reused = x_reused = None
         if k == 0:
             proposal = prior
-            theta = proposal.sample((num_simulations[k],))
+            theta_reused, x_reused = _load_round0_simulations(config, simulator, num_simulations[0])
+            n_reused = 0 if theta_reused is None else theta_reused.shape[0]
+            theta = proposal.sample((num_simulations[k] - n_reused,))
         else:
             proposal = posterior.set_default_x(x_o)
             theta = _sample_with_finite_prior(
@@ -255,24 +258,46 @@ def run_sequential_snpe(
             )
         print(
             f"--- sequential SNPE round {k}/{num_rounds - 1}: "
-            f"simulating {num_simulations[k]} draws from "
+            f"simulating {theta.shape[0]} draws from "
             f"{'the prior' if k == 0 else 'the x_o-focused proposal'} ---"
         )
 
-        x = simulator(theta)
-
-        io_utils.write_batches(
-            sim_dir / f"round_{k}",
-            x,
-            theta,
-            batch_size=config.storage.batch_size,
-            param_names=param_names,
-            config_hash=config.simulation_hash,
-            compression=config.storage.compression,
-            show_progress=show_sim_progress,
+        x = simulator(theta) if theta.shape[0] > 0 else theta.new_empty((0, simulator.data_length))
+        bank_complete = theta_reused is not None and theta.shape[0] == 0 and (
+            config.training.round0_simulations_from == config.run_name
         )
 
-        inference = inference.append_simulations(theta, x, proposal=(None if k == 0 else proposal))
+        if theta_reused is not None:
+            # Stored prior draws are as valid round-0 training data as fresh ones.
+            theta, x = torch.cat([theta_reused, theta]), torch.cat([x_reused, x])
+            print(f"--- round 0 trains on {theta.shape[0]} simulations ({theta_reused.shape[0]} reused) ---")
+
+        # The stored round_k bank is exactly what round k trains on (reused + new
+        # draws). Written next to it and swapped in only when complete, so a bank
+        # that is being extended in place survives a crash mid-write.
+        round_dir = sim_dir / f"round_{k}"
+        staging_dir = sim_dir / f"round_{k}.writing"
+        if bank_complete:
+            # This run's own stored bank already holds every draw (e.g. retraining
+            # after a crash): nothing new to store.
+            pass
+        else:
+            io_utils.write_batches(
+                staging_dir,
+                x,
+                theta,
+                batch_size=config.storage.batch_size,
+                param_names=param_names,
+                config_hash=config.simulation_hash,
+                compression=config.storage.compression,
+                show_progress=show_sim_progress,
+            )
+            if round_dir.exists():
+                shutil.rmtree(round_dir)
+            staging_dir.rename(round_dir)
+        inference = inference.append_simulations(
+            theta, x, proposal=(None if k == 0 else proposal), data_device=config.training.data_device,
+        )
         inference.train(
             training_batch_size=config.training.training_batch_size,
             learning_rate=config.training.learning_rate,
@@ -298,6 +323,35 @@ def run_sequential_snpe(
             (posterior_dir / f"inference_round{k - 1}.pkl").unlink(missing_ok=True)
 
     return posterior
+
+
+def _load_round0_simulations(config, simulator, n_total: int):
+    """`(theta, x)` of run `config.training.round0_simulations_from`'s round-0 bank, or `(None, None)`.
+
+    The source may be the active run itself: its stored bank is then extended
+    in place (e.g. 500k -> 1M prior draws, simulating only the new 500k).
+
+    Checked against the active config first (`io_utils.check_manifest_compatible`:
+    same simulation hash -- template, parametrization, priors, grid,
+    foregrounds -- same parameters and data length), so only draws from the
+    very same prior and simulator are ever mixed in.
+    """
+    source = config.training.round0_simulations_from
+    if source is None:
+        return None, None
+    directory = paths.OUTPUTS_DIR / source / "simulations" / "round_0"
+    io_utils.check_manifest_compatible(
+        io_utils.read_manifest(directory), config_hash=config.simulation_hash,
+        param_names=simulator.model.param_names, data_length=simulator.data_length,
+    )
+    x, theta = io_utils.load_all_batches(directory)
+    if theta.shape[0] > n_total:
+        raise ValueError(
+            f"{directory} holds {theta.shape[0]} simulations, more than num_simulations_per_round[0] = {n_total}"
+        )
+    print(f"--- reusing {theta.shape[0]} round-0 simulations from {directory} ---")
+    as_tensor = lambda a: torch.as_tensor(a, dtype=torch.float32, device=simulator.device)
+    return as_tensor(theta), as_tensor(x)
 
 
 def load_inference_checkpoint(path: Path) -> SNPE:
