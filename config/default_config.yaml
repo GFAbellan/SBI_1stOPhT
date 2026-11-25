@@ -106,6 +106,16 @@ priors:
 simulator:
   device: "auto"                # "auto" (cuda if available else cpu) | "cuda" | "cpu"
   simulation_batch_size: 4096   # GPU-throughput knob, decoupled from storage.batch_size
+  # How the stochastic sky (signal + foregrounds) and the instrument noise
+  # combine in the power measured in each of the N_CHUNK data chunks (see
+  # sbi1opht/simulator.py):
+  #   "combined" -- one draw per channel with power Omega_sky + Omega_noise:
+  #                 the statistics of |s + n|^2, as the Nautilus likelihood assumes
+  #   "separate" -- sky and noise drawn and squared separately, the sky draw
+  #                 shared by AA and TT (arXiv:2309.08430 eqs. (3.3)-(3.5)); no
+  #                 signal-noise cross term, so less scatter where they are
+  #                 comparable. Configs without this key use "separate".
+  noise_model: "combined"
 
 storage:
   batch_size: 4096      # rows per stored batch_*.h5 file (large: many small files are slow on shared filesystems)
@@ -119,11 +129,27 @@ training:
   # the prior; every later round simulates from posterior.set_default_x(x_o)
   # -- concentrating budget on the actual observation's posterior mass.
   num_simulations_per_round: [100000, 50000, 50000, 600000]
-  learning_rate: 1.0e-4
+  # Batch size / learning rate tuned for the fast trainer on 1M prior draws
+  # (sbi's own loop used 256 / 1e-4); used for every round.
+  learning_rate: 6.0e-4
   validation_fraction: 0.2
-  max_num_epochs: 200
-  training_batch_size: 256
-  show_train_summary: true
+  max_num_epochs: 1000   # upper bound; training normally ends by the stopping rule below
+  training_batch_size: 2048
+  # Trainer: "fast" (sbi1opht.fast_training: same network and losses as sbi --
+  # maximum likelihood in round 0, SNPE_C's atomic loss later -- ~25x faster on
+  # a GPU, learning-rate decay below) or "sbi" (SNPE.train). An "mdn" density
+  # estimator in rounds > 0 (sbi's non-atomic loss) always uses sbi's loop.
+  trainer: "fast"
+  # Stop after stop_after_epochs epochs whose validation log-prob does not beat
+  # the last reference by 0.005 ("fast"; sbi's loop: by any amount).
+  stop_after_epochs: 20
+  # "fast" only. lr_schedule: "plateau" multiplies the learning rate by
+  # lr_decay_factor after more than lr_decay_patience epochs without a 1e-3
+  # validation gain, down to 1e-5; "cosine" lowers it along a half cosine over
+  # max_num_epochs to 1e-5; "constant" keeps it.
+  lr_schedule: "plateau"
+  lr_decay_factor: 0.5
+  lr_decay_patience: 10
   # Normalizing flow of sbi.utils.posterior_nn: model_type "nsf" (neural spline
   # flow), "maf", "mdn", "made", ...; hidden_features/num_transforms size it.
   density_estimator: {model_type: "nsf", hidden_features: 64, num_transforms: 3}
@@ -137,22 +163,21 @@ training:
   # Optional: reuse run <run_name>'s stored round-0 (prior) simulations, so only
   # the rest of num_simulations_per_round[0] is simulated anew. May be this
   # run's own name, to extend its bank in place (e.g. 500k -> 1M). The source
-  # must share template, parametrization, priors, grid and foregrounds (checked).
+  # must share template, parametrization, priors, grid, foregrounds and the
+  # simulator's noise_model (checked).
   round0_simulations_from: null
-  # Optional: where the training data live. null = the training device
-  # (fastest); "cpu" keeps them in system memory and moves one batch at a time
-  # to the GPU -- needed once they outgrow GPU memory (~1M sims on a 40 GB A100).
-  data_device: null
-
-progress:
-  show_simulation_progress: true
-  show_training_progress: true
 
 plotting:
   pls_file: "plis_LISA_new_noise.dat"   # power-law-integrated sensitivity curve drawn in signal-bands
   corner_backend: "getdist"             # currently unused: corner plots always use getdist
-  n_posterior_samples: 100000
+  n_posterior_samples: 100000           # posterior draws for corner, compare, corner-rounds and signal-bands
   reconstructed_signal:
     n_theta_draws: 5000
     central_statistic: "median"   # "median" (coherent with percentile CIs) or "mean"
     credible_intervals: [0.68, 0.95]
+  # plot_results.py coverage / sbc-histogram (command-line flags of the same name override these)
+  calibration:
+    n_sims: 500                 # fresh (theta, x) calibration trials, drawn from the tested round's training proposal
+    n_posterior_samples: 1000   # coverage and sbc-histogram: posterior samples per trial used to rank the true theta
+    n_bins: 20                  # sbc-histogram only: rank-histogram bins (500 trials / 20 bins = 25 expected per bin)
+    band_level: 0.99            # sbc-histogram only: probability content of the binomial band expected if calibrated

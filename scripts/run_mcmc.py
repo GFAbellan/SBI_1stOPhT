@@ -104,8 +104,8 @@ def _make_log_likelihood(model, f, x_o):
         # `np.array` first: nautilus passes each value as a 0-d array, which `torch.tensor([...])` rejects.
         theta = torch.from_numpy(np.array([param_dict[name] for name in param_names], dtype=np.float64))
 
-        # Shared between AA/TT in the active (no-old-binning) procedure -- see
-        # `simulator.Simulator._simulate_chunk`.
+        # Omega_sky enters both AA and TT, as in `simulator.Simulator._simulate_chunk`; the
+        # likelihood's scatter is that of simulator.noise_model "combined" (see `simulator`).
         Omega_GW = model.omega_sky(f64, theta).numpy()
         Omega_noise_AA = model.omega_noise(f64, theta, "AA").numpy()
         Omega_noise_TT = model.omega_noise(f64, theta, "TT").numpy()

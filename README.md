@@ -60,7 +60,7 @@ https://pytorch.org/get-started/locally/, then run `pip install -e .`.
 ## Configuration
 
 Everything -- fiducial parameters, priors, frequency-grid mode, sequential-SNPE
-schedule, storage/progress/plotting options -- is driven by one YAML file; see
+schedule, storage/plotting options -- is driven by one YAML file; see
 the fully-commented [`config/default_config.yaml`](config/default_config.yaml)
 (its defaults reproduce the active pipeline's "narrow priors" configuration).
 Copy it, edit `run_name` plus whatever else you need, and pass
@@ -73,6 +73,28 @@ the precomputed 1000-bin grid (no coarse-graining, `data_length = 2000`);
 `mode: legacy_full_resolution_with_binning` is available as an opt-in to
 reproduce/compare against historical full-resolution results (orders of
 magnitude slower -- see `simulator.py`'s module docstring).
+
+`simulator.noise_model` sets how the sky signal and the instrument noise
+combine in the power measured in each data chunk. `"combined"` (the default config) draws
+each channel with the total power `Omega_sky + Omega_noise`, i.e. the
+statistics of `|s + n|^2` that the Nautilus likelihood assumes.
+`"separate"` squares sky and noise draws separately, with one sky draw shared
+by AA and TT, as in arXiv:2309.08430 eqs. (3.3)-(3.5): same mean, but no
+signal-noise cross term in the scatter. Configs without the key, i.e. all
+runs made before the option existed, use `"separate"`.
+
+### Training
+
+Every round trains by default with `sbi1opht.fast_training`
+(`training.trainer: "fast"`): the same network and losses as sbi's
+`SNPE.train` (maximum likelihood in round 0, SNPE_C's atomic loss in later
+rounds), but ~25x faster on a GPU -- it avoids nflows' CPU-GPU syncs and
+replays each step's forward+backward as a CUDA graph -- and it decays the
+learning rate when the validation log-prob plateaus. With the defaults
+(batch 2048, learning rate 6e-4 halved after 10 stalled epochs down to 1e-5,
+stop once 20 epochs gain < 0.005), 1M simulations train in ~7 min on an A100
+and reach a higher validation log-prob than sbi's loop did in 3.5 h on an
+H100. `trainer: "sbi"` restores sbi's loop.
 
 ### Astrophysical foregrounds
 
@@ -173,6 +195,7 @@ python scripts/plot_results.py loss-curves   --config cfg.yaml [--checkpoint pos
 python scripts/plot_results.py signal-bands  --config cfg.yaml [--posterior posteriors/posterior_round4.pkl]
 python scripts/plot_results.py coverage      --config cfg.yaml [--round 4] [--n-sims 500] [--n-posterior-samples 1000]
 python scripts/plot_results.py sbc-histogram --config cfg.yaml [--round 4] [--n-sims 500] [--n-posterior-samples 1000] [--n-bins 20] [--band-level 0.99]
+# coverage/sbc-histogram defaults come from the config's plotting.calibration block; the flags override them
 ```
 
 `corner` overlays the SBI and MCMC posteriors (`--compare-mcmc`), optionally

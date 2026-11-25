@@ -3,23 +3,35 @@
 GPU-batched PyTorch implementation of the chi-square-like mock-data
 generator the active pipeline actually trains on. For one draw of
 `theta = (theta_signal, theta_foregrounds, P, A)` (column layout owned by
-`model.SpectralModel`), the procedure is:
+`model.SpectralModel`), every data point is the mean over `N_CHUNK` data
+chunks of the measured power in that chunk: for a zero-mean Gaussian process
+with expected power `S`, one chunk measures `S * (eps1**2 + eps2**2) / 2`
+(eps standard normal, i.e. `S * Exp(1)`).
+`Omega_sky` is the 1stOPhT signal plus every active foreground
+(`SpectralModel.omega_sky`): the foregrounds are additional stochastic sky
+components, so they enter exactly where the signal does. (Summing the spectra
+and drawing once is exact: a sum of independent zero-mean Gaussian sky
+components is itself Gaussian with the summed variance.) With no foregrounds
+configured this is just `Omega_GW`. `config.simulator.noise_model` picks how
+sky and noise combine:
 
-1. `std_signal = sqrt(Omega_sky(f, theta))` -- **shared** between the AA and
-   TT channels. `Omega_sky` is the 1stOPhT signal plus every active
-   foreground (`SpectralModel.omega_sky`): the foregrounds are additional
-   stochastic sky components, so they enter exactly where the signal does.
-   (Summing the spectra and drawing once is exact: a sum of independent
-   zero-mean Gaussian sky components is itself Gaussian with the summed
-   variance.) With no foregrounds configured this is just `Omega_GW`.
-2. Draw two independent `(n_freq, N_CHUNK)` standard-normal arrays, scale by
-   `std_signal`, square, sum, and halve -> `c_signal` (`c2` in the original);
-   this *exact* tensor is reused, unchanged, for both channels below.
-3. **AA**: `std_noise = sqrt(Omega_noiseh2_AA(f, L, c, P, A))`; the same
-   two-Gaussian combination -> `c_noise`; `Data_AA = mean(c_signal + c_noise,
-   over the N_CHUNK axis)`.
-4. **TT**: identical, with `Omega_noiseh2_TT`, reusing `c_signal`.
-5. `x = concat([log10(Data_AA), log10(Data_TT)])`.
+- `"separate"` (arXiv:2309.08430 eqs. (3.3)-(3.5); the default when the key is
+  absent, so older runs keep their simulator):
+  1. sky draws `c_signal` (`c2` in the original) with power `Omega_sky`,
+     **shared** -- the exact same tensor -- between the AA and TT channels;
+  2. **AA**: noise draws `c_noise` with power `Omega_noiseh2_AA(f, L, c, P, A)`;
+     `Data_AA = mean(c_signal + c_noise, over the N_CHUNK axis)`;
+  3. **TT**: identical, with `Omega_noiseh2_TT`, reusing `c_signal`.
+  Squaring sky and noise separately leaves out the cross term `2 Re(s n*)` of
+  the measured `|s + n|**2`: same mean, but per-chunk variance
+  `Omega_sky**2 + Omega_noise**2` instead of `(Omega_sky + Omega_noise)**2`.
+- `"combined"`: per channel, independent draws with the total power
+  `Omega_sky + Omega_noiseh2_<ch>` -- the exact statistics of `|s + n|**2`
+  for independent Gaussian sky and noise, and the variance the Nautilus
+  likelihood (`run_mcmc.py`) assumes. The AA and TT sky realizations are
+  independent (their cross-spectrum vanishes for an isotropic background).
+
+Then `x = concat([log10(Data_AA), log10(Data_TT)])`.
 
 `Simulator` batches this over the parameter dimension too -- the original
 processes one `theta` at a time -- and chunks internally over
@@ -37,7 +49,8 @@ a `float32` grid silently zeroes out ~40% of `Omega_noiseh2_TT`'s bins
 `float64` likelihood (e.g. `run_mcmc.py`) evaluated against it. Only
 `std_signal`/`std_noise` -- the `sqrt(Omega_*)` actually multiplying the
 `(N_CHUNK,)` Gaussian draws -- are cast down to `float32` for the
-GPU-resident random-number combination, i.e. signal/noise spectra are
+GPU-resident random-number combination ("separate"; with "combined" the
+`sqrt` of the float64 sum `Omega_sky + Omega_noise`), i.e. signal/noise spectra are
 computed in float64 and only the final noise-realization draw is cast to
 float32.
 
@@ -64,6 +77,8 @@ from . import config as config_mod
 from . import constants, noise, paths
 from .frequency_grid import FrequencyGrid, coarse_grain
 from .model import SpectralModel
+
+NOISE_MODELS = ("separate", "combined")   # `config.simulator.noise_model`, see the module docstring
 
 
 def resolve_device(device_spec: str) -> torch.device:
@@ -92,11 +107,14 @@ class Simulator:
         self.n_chunk = constants.N_CHUNK
         self.device = device if device is not None else resolve_device(config.simulator.device)
         self.simulation_batch_size = config.simulator.simulation_batch_size
-        self.show_progress = config.progress.show_simulation_progress
+        self.noise_model = config.simulator.noise_model
+        if self.noise_model not in NOISE_MODELS:
+            raise ValueError(f"simulator.noise_model {self.noise_model!r}; expected one of {NOISE_MODELS}")
+        self.show_progress = True
         # float64, NOT float32 (see module docstring): `model.omega_sky`/`noise.Omega_noiseh2_*`
         # are evaluated on this grid, and their intermediate terms underflow float32's subnormal
-        # range at the low-frequency end. Only `std_signal`/`std_noise` get cast to float32, in
-        # `_simulate_chunk`/`_channel_data`, right before the random-number combination.
+        # range at the low-frequency end. Only the standard deviations get cast to float32, in
+        # `_chunk_power_draws`, right before the random-number combination.
         self.f = frequency_grid.f_eval.to(device=self.device, dtype=torch.float64)
         if frequency_grid.legacy_binning is not None:
             warnings.warn(
@@ -140,19 +158,19 @@ class Simulator:
         """One internally-batched pass of the chi-square-like generator over `theta: (B, ...)` (float64)."""
         P, A = self.model.noise_params(theta)  # (B, 1) each
         f = self.f
-        B, F, C = theta.shape[0], f.shape[0], self.n_chunk
+        # signal + foregrounds and the noise, all evaluated in float64 (see module docstring)
+        Omega_sky = self.model.omega_sky(f, theta)  # (B, F)
+        Omega_noise_AA = noise.Omega_noiseh2_AA(f, constants.LISA_ARM_LENGTH, constants.SPEED_OF_LIGHT, P, A)
+        Omega_noise_TT = noise.Omega_noiseh2_TT(f, constants.LISA_ARM_LENGTH, constants.SPEED_OF_LIGHT, P, A)
 
-        # --- shared sky contribution ("c2" in the original): drawn ONCE, reused for AA and TT ---
-        # signal + foregrounds, evaluated in float64 (see module docstring); only `std_signal` --
-        # the factor actually multiplying the float32 Gaussian draws -- is cast down, mirroring the
-        # original's Float64-physics-then-Float32-randn split.
-        std_signal = torch.sqrt(self.model.omega_sky(f, theta)).unsqueeze(-1).to(torch.float32)  # (B, F, 1)
-        eps1 = std_signal * self._randn((B, F, C), generator)
-        eps2 = std_signal * self._randn((B, F, C), generator)
-        c_signal = (eps1**2 + eps2**2) / 2  # (B, F, C), float32
-
-        Data_AA = self._channel_data(f, P, A, c_signal, noise.Omega_noiseh2_AA, generator)
-        Data_TT = self._channel_data(f, P, A, c_signal, noise.Omega_noiseh2_TT, generator)
+        # Linear-scale data (B, F); log10 deferred (legacy mode coarse-grains first).
+        if self.noise_model == "separate":
+            c_signal = self._chunk_power_draws(Omega_sky, generator)  # drawn ONCE, reused for AA and TT
+            Data_AA = (c_signal + self._chunk_power_draws(Omega_noise_AA, generator)).mean(dim=-1)
+            Data_TT = (c_signal + self._chunk_power_draws(Omega_noise_TT, generator)).mean(dim=-1)
+        else:  # "combined"
+            Data_AA = self._chunk_power_draws(Omega_sky + Omega_noise_AA, generator).mean(dim=-1)
+            Data_TT = self._chunk_power_draws(Omega_sky + Omega_noise_TT, generator).mean(dim=-1)
 
         if self.grid.legacy_binning is not None:
             Data_AA = self._legacy_coarse_grain(Data_AA, P, A)
@@ -160,19 +178,17 @@ class Simulator:
 
         return torch.cat([torch.log10(Data_AA), torch.log10(Data_TT)], dim=-1)
 
-    def _channel_data(self, f, P, A, c_signal, omega_noise_fn, generator):
-        """Linear-scale `Data = mean(c_signal + c_noise, over the N_CHUNK axis)` for one channel.
+    def _chunk_power_draws(self, power: torch.Tensor, generator: Optional[torch.Generator]) -> torch.Tensor:
+        """`(B, F, N_CHUNK)` float32 draws `power * (eps1**2 + eps2**2) / 2` for float64 `power: (B, F)`.
 
-        `f`/`P`/`A` are float64 -- `omega_noise_fn` (`noise.Omega_noiseh2_AA`/`_TT`) is evaluated
-        in float64 for the same subnormal-underflow reason as `omega_sky` above (see module
-        docstring); only `std_noise` is cast down to float32 before combining with `c_signal`.
+        Only `sqrt(power)` -- the factor actually multiplying the float32 Gaussian draws -- is cast
+        down, mirroring the original's Float64-physics-then-Float32-randn split.
         """
-        Omega_noise = omega_noise_fn(f, constants.LISA_ARM_LENGTH, constants.SPEED_OF_LIGHT, P, A)  # (B, F), float64
-        std_noise = torch.sqrt(Omega_noise).unsqueeze(-1).to(torch.float32)  # (B, F, 1)
-        eps1 = std_noise * self._randn(c_signal.shape, generator)
-        eps2 = std_noise * self._randn(c_signal.shape, generator)
-        c_noise = (eps1**2 + eps2**2) / 2
-        return (c_signal + c_noise).mean(dim=-1)  # (B, F), linear scale -- log10 deferred (legacy mode coarse-grains first)
+        std = torch.sqrt(power).unsqueeze(-1).to(torch.float32)  # (B, F, 1)
+        shape = (*power.shape, self.n_chunk)
+        eps1 = std * self._randn(shape, generator)
+        eps2 = std * self._randn(shape, generator)
+        return (eps1**2 + eps2**2) / 2
 
     def _legacy_coarse_grain(self, Data: torch.Tensor, P: torch.Tensor, A: torch.Tensor) -> torch.Tensor:
         """Inverse-noise-weighted coarse-graining of linear-scale `Data`.
@@ -220,7 +236,8 @@ def generate_or_load_mock_observation(config, simulator: Simulator):
     `simulator.model.param_names`). Raises `ValueError` if a previously-saved
     mock observation under this `run_name` was built from a different seed or
     fiducials -- or a different set of parameters, e.g. after enabling
-    foregrounds -- than the active config (most likely a stale `run_name` reuse).
+    foregrounds, or a different `simulator.noise_model` -- than the active
+    config (most likely a stale `run_name` reuse).
 
     With `config.mock_observation.reuse_from_run` set, `x_o` is copied from
     that run's `mock_observation.h5` instead of simulated (after checking it
@@ -239,14 +256,17 @@ def generate_or_load_mock_observation(config, simulator: Simulator):
             stored_theta = torch.as_tensor(fh["theta_fiducial"][...], dtype=torch.float32)
             stored_seed = int(fh.attrs["seed"])
             stored_source = fh.attrs.get("reused_from_run", "")
+            stored_noise_model = fh.attrs.get("noise_model", "separate")   # files written before the option existed
         same_theta = stored_theta.shape == theta_fiducial.shape and torch.allclose(stored_theta, theta_fiducial)
         same_source = stored_source == (config.mock_observation.reuse_from_run or "")
-        if stored_seed != int(config.mock_observation.seed) or not same_theta or not same_source:
+        same_noise_model = stored_noise_model == config.simulator.noise_model
+        if stored_seed != int(config.mock_observation.seed) or not same_theta or not same_source or not same_noise_model:
             raise ValueError(
-                f"{path} holds a mock observation built from a different seed/fiducials/source run "
+                f"{path} holds a mock observation built from a different seed/fiducials/source run/noise model "
                 f"than the active config (seed {stored_seed} vs {config.mock_observation.seed}; "
                 f"theta_fiducial {stored_theta.tolist()} vs {theta_fiducial.tolist()}; "
-                f"reused_from_run {stored_source!r} vs {config.mock_observation.reuse_from_run!r}). "
+                f"reused_from_run {stored_source!r} vs {config.mock_observation.reuse_from_run!r}; "
+                f"noise_model {stored_noise_model!r} vs {config.simulator.noise_model!r}). "
                 "Delete it, or pick a different run_name, to regenerate from the new config."
             )
         return x_o.to(simulator.device), stored_theta.to(simulator.device)
@@ -262,6 +282,7 @@ def generate_or_load_mock_observation(config, simulator: Simulator):
         fh.create_dataset("x_o", data=x_o.detach().cpu().numpy())
         fh.create_dataset("theta_fiducial", data=theta_fiducial.numpy())
         fh.attrs["seed"] = int(config.mock_observation.seed)
+        fh.attrs["noise_model"] = config.simulator.noise_model
         if config.mock_observation.reuse_from_run is not None:
             fh.attrs["reused_from_run"] = config.mock_observation.reuse_from_run
     return x_o, theta_fiducial.to(simulator.device)
@@ -270,7 +291,7 @@ def generate_or_load_mock_observation(config, simulator: Simulator):
 def _reused_mock_observation(config, names: list[str]) -> torch.Tensor:
     """`x_o` of run `config.mock_observation.reuse_from_run`, after checking it describes the same data.
 
-    That run's seed, frequency grid, foregrounds, and fiducials must match
+    That run's seed, frequency grid, foregrounds, noise model, and fiducials must match
     the active config's -- fiducials compared in the active parametrization
     (`names`), which `config.load_config` derives for the other run where
     needed (e.g. its peak fiducials from its cosmo ones).
@@ -278,7 +299,7 @@ def _reused_mock_observation(config, names: list[str]) -> torch.Tensor:
     source_dir = paths.OUTPUTS_DIR / config.mock_observation.reuse_from_run
     source = config_mod.load_config(source_dir / "config_used.yaml")
     mismatches = [
-        field for field in ("mock_observation.seed", "frequency_grid", "foregrounds")
+        field for field in ("mock_observation.seed", "frequency_grid", "foregrounds", "simulator.noise_model")
         if _nested_attr(source, field) != _nested_attr(config, field)
     ]
     for name in names:

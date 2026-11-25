@@ -33,7 +33,7 @@ Validation performed here (fail fast at load time, not mid-run):
 
 Also computes `Config.simulation_hash` -- an opaque fingerprint of every
 config section that determines what `simulator(theta)` produces (template,
-priors, frequency grid, foregrounds), used by `io_utils.check_manifest_compatible`
+priors, frequency grid, foregrounds, simulator noise model), used by `io_utils.check_manifest_compatible`
 to guard against silently reusing simulation batches drawn under a different
 physics setup. Only the *active* parameters' priors enter it, so keeping
 fiducials/priors for inactive foregrounds in a config doesn't change it.
@@ -80,6 +80,9 @@ class MockObservationConfig:
 class SimulatorConfig:
     device: str
     simulation_batch_size: int
+    # "separate" (arXiv:2309.08430) | "combined", see the `simulator` module docstring. Configs
+    # without the key (every run before it existed) get "separate", i.e. their own simulator.
+    noise_model: str = "separate"
 
 
 @dataclass(frozen=True)
@@ -110,7 +113,6 @@ class TrainingConfig:
     validation_fraction: float
     max_num_epochs: int
     training_batch_size: int
-    show_train_summary: bool
     density_estimator: DensityEstimatorConfig
     embedding_net: EmbeddingNetConfig
     # Run whose stored round-0 (prior) simulations seed this run's round 0, so
@@ -118,17 +120,23 @@ class TrainingConfig:
     # (see sequential_npe.run_sequential_snpe); may be this run itself, to
     # extend its own bank in place.
     round0_simulations_from: Optional[str] = None
-    # Where the training data live: None = the training device (fastest);
-    # "cpu" keeps them in system memory, moving one batch at a time to the GPU
-    # -- needed once the data (and sbi's copies of them) outgrow GPU memory,
-    # e.g. ~1M simulations on a 40 GB A100.
-    data_device: Optional[str] = None
+    # Trainer: "fast" = sbi1opht.fast_training.train_npe (same losses and
+    # network as sbi, ~25x faster, learning-rate decay); "sbi" = sbi's own
+    # SNPE.train. An "mdn" estimator in rounds > 0 always uses sbi's.
+    trainer: str = "fast"
+    # Shared by both trainers: stop after this many epochs without a validation
+    # gain (of at least 0.005 for "fast").
+    stop_after_epochs: int = 20
+    # "fast" trainer only (see fast_training.train_npe; learning-rate floor 1e-5).
+    lr_schedule: str = "plateau"
+    lr_decay_factor: float = 0.5
+    lr_decay_patience: int = 10
 
-
-@dataclass(frozen=True)
-class ProgressConfig:
-    show_simulation_progress: bool
-    show_training_progress: bool
+    def __post_init__(self):
+        if self.trainer not in ("fast", "sbi"):
+            raise ValueError(f"training.trainer must be 'fast' or 'sbi', not {self.trainer!r}")
+        if self.lr_schedule not in ("constant", "plateau", "cosine"):
+            raise ValueError(f"training.lr_schedule must be 'constant', 'plateau' or 'cosine', not {self.lr_schedule!r}")
 
 
 @dataclass(frozen=True)
@@ -139,11 +147,21 @@ class ReconstructedSignalConfig:
 
 
 @dataclass(frozen=True)
+class CalibrationConfig:
+    """`plot_results.py coverage` / `sbc-histogram` settings (each overridable on the command line)."""
+    n_sims: int = 500
+    n_posterior_samples: int = 1000
+    n_bins: int = 20
+    band_level: float = 0.99
+
+
+@dataclass(frozen=True)
 class PlottingConfig:
     pls_file: str
     corner_backend: str
     n_posterior_samples: int
     reconstructed_signal: ReconstructedSignalConfig
+    calibration: CalibrationConfig = CalibrationConfig()
 
 
 @dataclass(frozen=True)
@@ -158,7 +176,6 @@ class Config:
     simulator: SimulatorConfig
     storage: StorageConfig
     training: TrainingConfig
-    progress: ProgressConfig
     plotting: PlottingConfig
     simulation_hash: str
     source_path: Optional[Path] = None
@@ -219,6 +236,7 @@ def _build_config(raw: dict, *, source_path: Optional[Path] = None) -> Config:
         priors={name: raw["priors"][name] for name in active_names},
         frequency_grid=raw["frequency_grid"],
         foregrounds=foregrounds,
+        noise_model=raw["simulator"].get("noise_model", "separate"),
     )
 
     return Config(
@@ -241,22 +259,27 @@ def _build_config(raw: dict, *, source_path: Optional[Path] = None) -> Config:
             validation_fraction=float(training_raw["validation_fraction"]),
             max_num_epochs=int(training_raw["max_num_epochs"]),
             training_batch_size=int(training_raw["training_batch_size"]),
-            show_train_summary=bool(training_raw["show_train_summary"]),
             density_estimator=DensityEstimatorConfig(**training_raw["density_estimator"]),
             embedding_net=EmbeddingNetConfig(**training_raw["embedding_net"]),
             round0_simulations_from=training_raw.get("round0_simulations_from"),
-            data_device=training_raw.get("data_device"),
+            **{key: type_(training_raw[key]) for key, type_ in _OPTIONAL_TRAINING_KEYS.items() if key in training_raw},
         ),
-        progress=ProgressConfig(**raw["progress"]),
         plotting=PlottingConfig(
             pls_file=raw["plotting"]["pls_file"],
             corner_backend=raw["plotting"]["corner_backend"],
             n_posterior_samples=int(raw["plotting"]["n_posterior_samples"]),
             reconstructed_signal=ReconstructedSignalConfig(**raw["plotting"]["reconstructed_signal"]),
+            calibration=CalibrationConfig(**raw["plotting"].get("calibration", {})),
         ),
         simulation_hash=simulation_hash,
         source_path=source_path,
     )
+
+
+_OPTIONAL_TRAINING_KEYS = {
+    "trainer": str, "stop_after_epochs": int,
+    "lr_schedule": str, "lr_decay_factor": float, "lr_decay_patience": int,
+}
 
 
 def _check_param_keys(section: str, entries: dict, active_names: list[str], allowed_extra_names: set[str]) -> None:
@@ -293,6 +316,7 @@ def _resolve_num_simulations_per_round(spec, num_rounds: int) -> list[int]:
 
 def _compute_simulation_hash(
     *, template_name: str, parametrization: str, priors: dict, frequency_grid: dict, foregrounds: list,
+    noise_model: str,
 ) -> str:
     """Stable fingerprint of everything that determines what `simulator(theta)` produces.
 
@@ -303,12 +327,15 @@ def _compute_simulation_hash(
     `(theta, x)` pair. Training hyperparameters, storage layout, and
     run-naming deliberately do not feed into this -- they change how a
     posterior is fit to the simulations, not what the simulations are.
-    The parametrization enters only when it isn't the default, so runs made
-    before parametrizations existed keep their hash.
+    The parametrization and the simulator's noise model enter only when
+    they aren't the default, so runs made before these options existed keep
+    their hash.
     """
     fields = {"template": template_name, "priors": priors, "frequency_grid": frequency_grid, "foregrounds": foregrounds}
     if parametrization != DEFAULT_PARAMETRIZATION:
         fields["parametrization"] = parametrization
+    if noise_model != "separate":
+        fields["noise_model"] = noise_model
     payload = json.dumps(fields, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 

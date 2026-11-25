@@ -9,9 +9,16 @@ simulation budget where the posterior mass for the actual observation lives.
 `SNPE_C` corrects for the resulting proposal/prior mismatch via its atomic
 loss, so the final posterior remains a faithful p(theta | x_o) despite later
 rounds' theta no longer being prior-distributed.
+
+Every round is trained by default with `fast_training.train_npe`
+(`training.trainer: "fast"`): the same network and losses as sbi's
+`SNPE.train` (maximum likelihood in round 0, SNPE_C's atomic loss later),
+~25x faster, with learning-rate decay. An "mdn" density estimator in rounds
+> 0 (sbi's non-atomic loss) always trains with sbi's own loop.
 """
 from __future__ import annotations
 
+import json
 import os
 import pickle
 import shutil
@@ -207,7 +214,6 @@ def run_sequential_snpe(
     num_rounds = config.training.num_rounds
     num_simulations = config.training.num_simulations_per_round
     de_spec = config.training.density_estimator
-    show_sim_progress = config.progress.show_simulation_progress
     param_names = simulator.model.param_names
 
     sim_dir = run_dir / "simulations"
@@ -226,7 +232,7 @@ def run_sequential_snpe(
             prior=prior,
             density_estimator=density_estimator_build_fun,
             device=str(simulator.device),
-            show_progress_bars=config.progress.show_training_progress,
+            show_progress_bars=True,
             # default `summary_writer=None` would create `./sbi-logs/` relative to the cwd
             # (polluting the package directory); anchor it under this run's own output tree.
             summary_writer=SummaryWriter(log_dir=str(run_dir / "sbi-logs")),
@@ -254,7 +260,7 @@ def run_sequential_snpe(
         else:
             proposal = posterior.set_default_x(x_o)
             theta = _sample_with_finite_prior(
-                proposal, prior, num_simulations[k], show_progress_bars=show_sim_progress
+                proposal, prior, num_simulations[k], show_progress_bars=True
             )
         print(
             f"--- sequential SNPE round {k}/{num_rounds - 1}: "
@@ -262,7 +268,10 @@ def run_sequential_snpe(
             f"{'the prior' if k == 0 else 'the x_o-focused proposal'} ---"
         )
 
-        x = simulator(theta) if theta.shape[0] > 0 else theta.new_empty((0, simulator.data_length))
+        # Kept in system memory: only the trainer's own copy goes to the GPU (2M
+        # simulations are 16 GB of x, so one more GPU copy would not fit 40 GB).
+        x = (simulator(theta) if theta.shape[0] > 0 else theta.new_empty((0, simulator.data_length))).cpu()
+        theta = theta.cpu()
         bank_complete = theta_reused is not None and theta.shape[0] == 0 and (
             config.training.round0_simulations_from == config.run_name
         )
@@ -271,6 +280,7 @@ def run_sequential_snpe(
             # Stored prior draws are as valid round-0 training data as fresh ones.
             theta, x = torch.cat([theta_reused, theta]), torch.cat([x_reused, x])
             print(f"--- round 0 trains on {theta.shape[0]} simulations ({theta_reused.shape[0]} reused) ---")
+            theta_reused = x_reused = None   # free the pieces
 
         # The stored round_k bank is exactly what round k trains on (reused + new
         # draws). Written next to it and swapped in only when complete, so a bank
@@ -290,28 +300,38 @@ def run_sequential_snpe(
                 param_names=param_names,
                 config_hash=config.simulation_hash,
                 compression=config.storage.compression,
-                show_progress=show_sim_progress,
+                show_progress=True,
             )
             if round_dir.exists():
                 shutil.rmtree(round_dir)
             staging_dir.rename(round_dir)
+        # sbi's own copy of the simulations stays in system memory: the fast trainer
+        # moves what it trains on to the GPU itself, and sbi's loop moves one batch
+        # at a time (its several GPU copies would not fit ~1M simulations on a 40 GB GPU).
         inference = inference.append_simulations(
-            theta, x, proposal=(None if k == 0 else proposal), data_device=config.training.data_device,
+            theta, x, proposal=(None if k == 0 else proposal), data_device="cpu",
         )
-        inference.train(
-            training_batch_size=config.training.training_batch_size,
-            learning_rate=config.training.learning_rate,
-            validation_fraction=config.training.validation_fraction,
-            max_num_epochs=config.training.max_num_epochs,
-            discard_prior_samples=False,
-            show_train_summary=config.training.show_train_summary,
-        )
+        if config.training.trainer == "fast" and (k == 0 or de_spec.model_type != "mdn"):
+            _train_round_fast(config, inference, k, *((theta, x) if k == 0 else inference.get_simulations()[:2]))
+        else:
+            inference.train(
+                training_batch_size=config.training.training_batch_size,
+                learning_rate=config.training.learning_rate,
+                validation_fraction=config.training.validation_fraction,
+                max_num_epochs=config.training.max_num_epochs,
+                stop_after_epochs=config.training.stop_after_epochs,
+                discard_prior_samples=False,
+                show_train_summary=True,
+            )
         posterior = inference.build_posterior()
 
         with open(posterior_dir / f"posterior_round{k}.pkl", "wb") as fh:
             pickle.dump(posterior, fh)
         with open(posterior_dir / f"inference_round{k}.pkl", "wb") as fh:
             pickle.dump(inference, fh)
+        # Loss history on its own (a few kB): enough for `plot_results.py loss-curves`, so the
+        # ~16 GB inference pickle of a 2M-simulation run can be deleted once no more rounds follow.
+        save_training_summary(inference.summary, posterior_dir / f"training_summary_round{k}.json")
 
         # `inference_round{k}.pkl` carries every (theta, x) pair simulated so
         # far (sbi's atomic-loss correction needs the full history), growing by
@@ -321,8 +341,97 @@ def run_sequential_snpe(
         # round's copy is now redundant.
         if k > 0:
             (posterior_dir / f"inference_round{k - 1}.pkl").unlink(missing_ok=True)
+            (posterior_dir / f"training_summary_round{k - 1}.json").unlink(missing_ok=True)
 
     return posterior
+
+
+def save_training_summary(summary: dict, path) -> None:
+    """Write sbi's `inference.summary` (per-epoch losses, cumulative over rounds) to `path` as JSON."""
+    def plain(value):
+        if isinstance(value, (list, tuple)):
+            return [plain(v) for v in value]
+        return value.item() if hasattr(value, "item") else value
+    with open(path, "w") as fh:
+        json.dump({key: plain(value) for key, value in summary.items()}, fh)
+
+
+def load_training_summary(path) -> dict:
+    """Read a `training_summary_round*.json` written by `save_training_summary`."""
+    with open(path) as fh:
+        return json.load(fh)
+
+
+def _train_round_fast(config, inference: SNPE, k: int, theta: torch.Tensor, x: torch.Tensor) -> None:
+    """Train round `k` with `fast_training.train_npe`, leaving `inference` as `inference.train()` would.
+
+    `theta`, `x`: every simulation so far (all rounds). As sbi does: a fresh
+    random train/validation split each round; in round 0 a new network
+    (z-scored on the training rows) trained by maximum likelihood, in later
+    rounds the same network trained further with SNPE_C's atomic loss.
+    Afterwards `inference` holds the trained network (so `build_posterior()`
+    and later rounds pick it up) and the per-epoch history in
+    `inference.summary` (loss curves).
+    """
+    from .fast_training import build_density_estimator, train_npe   # fast_training imports this module
+
+    tc = config.training
+    device = torch.device(inference._device)
+    n = theta.shape[0]
+    permuted = torch.randperm(n)   # as sbi's get_dataloaders
+    n_train = int((1 - tc.validation_fraction) * n)
+    if k == 0:
+        # z-scoring statistics from the training rows, gathered in system memory
+        # (a GPU copy of them would not fit next to the data for 2M simulations)
+        rows = permuted[:n_train]
+        net, loss, log_prior = build_density_estimator(config, theta.cpu()[rows], x.cpu()[rows]).to(device), "mle", None
+        del rows
+    theta, x = theta.to(device), x.to(device)
+    train_idx, val_idx = permuted[:n_train].to(device), permuted[n_train:].to(device)
+    if k > 0:
+        net, loss = inference._neural_net.to(device), "atomic"
+        with torch.no_grad():
+            log_prior = torch.cat([inference._prior.log_prob(chunk) for chunk in theta.split(65536)]).to(device)
+        if not torch.isfinite(log_prior).all():
+            raise ValueError(f"round {k}: {int((~torch.isfinite(log_prior)).sum())} simulations have zero prior density")
+
+    def log_epoch(h):
+        print(f"epoch {h.epochs_trained:4d}  train {h.training_log_probs[-1]:8.4f}  "
+              f"val {h.validation_log_probs[-1]:8.4f}  best {h.best_validation_log_prob:8.4f} "
+              f"(epoch {h.best_epoch})  lr {h.learning_rates[-1]:.2e}  clipped {100 * h.clipped_fractions[-1]:.1f}%  "
+              f"{h.epoch_durations_sec[-1]:.2f} s", flush=True)
+
+    cuda_graph = device.type == "cuda"   # on a GPU, always (identical results, ~4.5x faster)
+    print(f"--- round {k}: fast training ({'maximum likelihood' if k == 0 else 'atomic loss'}) "
+          f"on {n_train} simulations ({n - n_train} validation), batch {tc.training_batch_size}, "
+          f"lr {tc.learning_rate:g} ({tc.lr_schedule}), CUDA graph {'on' if cuda_graph else 'off'} ---", flush=True)
+    history = train_npe(
+        net, theta, x, train_idx, val_idx,
+        batch_size=tc.training_batch_size, learning_rate=tc.learning_rate, max_num_epochs=tc.max_num_epochs,
+        stop_after_epochs=tc.stop_after_epochs, min_improvement=0.005,
+        lr_schedule=tc.lr_schedule, lr_decay_factor=tc.lr_decay_factor,
+        lr_decay_patience=tc.lr_decay_patience, min_learning_rate=1e-5,
+        on_epoch=log_epoch, cuda_graph=cuda_graph,
+        loss=loss, log_prior=log_prior,   # gradient clip (5) and atoms (10): sbi's defaults
+    )
+    net.zero_grad(set_to_none=True)
+
+    inference._neural_net = net
+    inference._round = k
+    inference.train_indices, inference.val_indices = train_idx.cpu(), val_idx.cpu()
+    inference.epoch = history.epochs_trained
+    inference._val_log_prob = history.validation_log_probs[-1]
+    inference._best_val_log_prob = history.best_validation_log_prob
+    summary = inference._summary
+    summary["training_log_probs"].extend(history.training_log_probs)
+    summary["validation_log_probs"].extend(history.validation_log_probs)
+    summary["epoch_durations_sec"].extend(history.epoch_durations_sec)
+    summary["epochs_trained"].append(history.epochs_trained)
+    summary["best_validation_log_prob"].append(history.best_validation_log_prob)
+    inference._summarize(round_=k)   # TensorBoard, as sbi does
+    print(f"--- round {k}: best validation log-prob {history.best_validation_log_prob:.4f} at epoch "
+          f"{history.best_epoch} of {history.epochs_trained} ({sum(history.epoch_durations_sec) / 60:.1f} min) ---",
+          flush=True)
 
 
 def _load_round0_simulations(config, simulator, n_total: int):
@@ -333,7 +442,7 @@ def _load_round0_simulations(config, simulator, n_total: int):
 
     Checked against the active config first (`io_utils.check_manifest_compatible`:
     same simulation hash -- template, parametrization, priors, grid,
-    foregrounds -- same parameters and data length), so only draws from the
+    foregrounds, noise model -- same parameters and data length), so only draws from the
     very same prior and simulator are ever mixed in.
     """
     source = config.training.round0_simulations_from
@@ -350,7 +459,7 @@ def _load_round0_simulations(config, simulator, n_total: int):
             f"{directory} holds {theta.shape[0]} simulations, more than num_simulations_per_round[0] = {n_total}"
         )
     print(f"--- reusing {theta.shape[0]} round-0 simulations from {directory} ---")
-    as_tensor = lambda a: torch.as_tensor(a, dtype=torch.float32, device=simulator.device)
+    as_tensor = lambda a: torch.as_tensor(a, dtype=torch.float32)   # system memory, as the new draws (see run_sequential_snpe)
     return as_tensor(theta), as_tensor(x)
 
 

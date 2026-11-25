@@ -4,7 +4,7 @@
     plot_results.py corner        --config cfg.yaml --posterior posteriors/posterior_round4.pkl [--compare-mcmc mcmc/nautilus_samples.npz] [--n-samples 50000] [--param-space cosmo|peak]
     plot_results.py compare       [--runs <run_name> ...] [--mcmc-from <run_name> ...] --param-space cosmo|peak [--labels ...] [--mcmc-labels ...]
     plot_results.py corner-rounds --config cfg.yaml [--rounds 0 1 2 3] [--n-samples 50000]
-    plot_results.py loss-curves   --config cfg.yaml [--checkpoint posteriors/inference_round4.pkl] [--round 4]
+    plot_results.py loss-curves   --config cfg.yaml [--checkpoint posteriors/training_summary_round4.json] [--round 4]
     plot_results.py signal-bands  --config cfg.yaml [--posterior posteriors/posterior_round4.pkl]
     plot_results.py coverage      --config cfg.yaml [--round 4] [--n-sims 500] [--n-posterior-samples 1000]
     plot_results.py sbc-histogram --config cfg.yaml [--round 4] [--n-sims 500] [--n-posterior-samples 1000] [--n-bins 20] [--band-level 0.99]
@@ -29,7 +29,8 @@ the SBI posteriors from multiple `posterior_round{k}.pkl` checkpoints of the
 *same* run (default: every round), one color per round, with no MCMC --
 useful for visualizing how the posterior contracts round-over-round.
 `loss-curves` reads
-`inference.summary` straight out of a pickled `inference_round*.pkl`
+`inference.summary` from the run's `training_summary_round*.json` (written
+next to every checkpoint), or else straight out of a pickled `inference_round*.pkl`
 checkpoint (see `plotting.plot_loss_curves`'s docstring for why
 this needs no TensorBoard parsing). `signal-bands` is the standalone
 reconstructed signal/foreground/noise figure (see
@@ -71,7 +72,7 @@ from sbi1opht import derived, paths, plotting
 from sbi1opht.frequency_grid import get_frequency_grid
 from sbi1opht.model import SpectralModel
 from sbi1opht.prior import build_prior, prior_ranges, spec_plot_limits
-from sbi1opht.sequential_npe import load_inference_checkpoint
+from sbi1opht.sequential_npe import load_inference_checkpoint, load_training_summary
 from sbi1opht.simulator import Simulator, generate_or_load_mock_observation, resolve_device
 
 
@@ -307,15 +308,21 @@ def _cmd_loss_curves(args):
     if args.checkpoint is not None:
         checkpoint_path = _resolve_path(run_dir, args.checkpoint)
     else:
+        # the small loss-history JSON if present, else the full inference pickle
         final_round = config.training.num_rounds - 1
-        checkpoint_path = run_dir / "posteriors" / f"inference_round{final_round}.pkl"
+        checkpoint_path = run_dir / "posteriors" / f"training_summary_round{final_round}.json"
+        if not checkpoint_path.exists():
+            checkpoint_path = run_dir / "posteriors" / f"inference_round{final_round}.pkl"
 
     print(f"--- reading inference.summary from {checkpoint_path} ---")
-    inference = load_inference_checkpoint(checkpoint_path)
+    if checkpoint_path.suffix == ".json":
+        summary = load_training_summary(checkpoint_path)
+    else:
+        summary = load_inference_checkpoint(checkpoint_path).summary
 
     rounds = [args.round] if args.round is not None else None
     out_path = _out_path(run_dir, args.out_name, "loss_curves.pdf")
-    plotting.plot_loss_curves(inference.summary, rounds=rounds, out_path=out_path)
+    plotting.plot_loss_curves(summary, rounds=rounds, out_path=out_path)
     print(f"wrote {out_path}")
 
 
@@ -364,6 +371,10 @@ def _sbc_ranks(args):
     Returns `(model, run_dir, ranks)`, `ranks` an `(n_sims, n_params)` array.
     """
     config, model, grid, simulator, run_dir = _shared_setup(args)
+    # Flags left unset take their value from the config's plotting.calibration.
+    for name, value in vars(config.plotting.calibration).items():
+        if getattr(args, name, None) is None:
+            setattr(args, name, value)
 
     round_idx = args.round if args.round is not None else config.training.num_rounds - 1
     posterior_path = run_dir / "posteriors" / f"posterior_round{round_idx}.pkl"
@@ -478,7 +489,7 @@ def main():
 
     p_loss = subparsers.add_parser("loss-curves", help="Per-round training/validation loss curves")
     p_loss.add_argument("--config", required=True, help="Path to a YAML config (see config/default_config.yaml)")
-    p_loss.add_argument("--checkpoint", default=None, help="inference_round*.pkl, relative to outputs/<run_name>/ unless absolute (default: the final round's)")
+    p_loss.add_argument("--checkpoint", default=None, help="training_summary_round*.json or inference_round*.pkl, relative to outputs/<run_name>/ unless absolute (default: the final round's JSON if present, else its pickle)")
     p_loss.add_argument("--round", type=int, default=None, help="Plot only this round index (default: every round trained so far)")
     p_loss.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: loss_curves.pdf)")
     p_loss.set_defaults(func=_cmd_loss_curves)
@@ -494,18 +505,18 @@ def main():
     p_coverage = subparsers.add_parser("coverage", help="Simulation-based-calibration coverage (z-z) plot, one panel per parameter")
     p_coverage.add_argument("--config", required=True, help="Path to a YAML config (see config/default_config.yaml)")
     p_coverage.add_argument("--round", type=int, default=None, help="Round whose posterior to test (default: the final round)")
-    p_coverage.add_argument("--n-sims", type=int, default=500, help="Fresh prior-drawn calibration (theta, x) pairs (default: 500)")
-    p_coverage.add_argument("--n-posterior-samples", type=int, default=1000, help="Posterior samples drawn per calibration trial for ranking (default: 1000)")
+    p_coverage.add_argument("--n-sims", type=int, default=None, help="Fresh calibration (theta, x) pairs from the round's training proposal (default: config.plotting.calibration.n_sims)")
+    p_coverage.add_argument("--n-posterior-samples", type=int, default=None, help="Posterior samples drawn per calibration trial for ranking (default: config.plotting.calibration.n_posterior_samples)")
     p_coverage.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: coverage.pdf)")
     p_coverage.set_defaults(func=_cmd_coverage)
 
     p_sbc = subparsers.add_parser("sbc-histogram", help="Simulation-based-calibration rank histograms, one panel per parameter (shows bias as well as over/underconfidence)")
     p_sbc.add_argument("--config", required=True, help="Path to a YAML config (see config/default_config.yaml)")
     p_sbc.add_argument("--round", type=int, default=None, help="Round whose posterior to test (default: the final round)")
-    p_sbc.add_argument("--n-sims", type=int, default=500, help="Fresh calibration (theta, x) pairs from the round's training proposal (default: 500)")
-    p_sbc.add_argument("--n-posterior-samples", type=int, default=1000, help="Posterior samples drawn per calibration trial for ranking (default: 1000)")
-    p_sbc.add_argument("--n-bins", type=int, default=20, help="Histogram bins (default: 20, i.e. 25 expected counts/bin for 500 trials)")
-    p_sbc.add_argument("--band-level", type=float, default=0.99, help="Probability content of the gray binomial band expected under calibration (default: 0.99)")
+    p_sbc.add_argument("--n-sims", type=int, default=None, help="Fresh calibration (theta, x) pairs from the round's training proposal (default: config.plotting.calibration.n_sims)")
+    p_sbc.add_argument("--n-posterior-samples", type=int, default=None, help="Posterior samples drawn per calibration trial for ranking (default: config.plotting.calibration.n_posterior_samples)")
+    p_sbc.add_argument("--n-bins", type=int, default=None, help="Histogram bins (default: config.plotting.calibration.n_bins)")
+    p_sbc.add_argument("--band-level", type=float, default=None, help="Probability content of the gray binomial band expected under calibration (default: config.plotting.calibration.band_level)")
     p_sbc.add_argument("--out-name", default=None, help="Output filename under outputs/<run_name>/plots/ (default: sbc_histogram.pdf)")
     p_sbc.set_defaults(func=_cmd_sbc_histogram)
 

@@ -68,7 +68,7 @@ def main():
         param_names=param_names,
         config_hash=config.simulation_hash,
         compression=config.storage.compression,
-        show_progress=config.progress.show_simulation_progress,
+        show_progress=True,
     )
     print(f"\nwrote {manifest['n_batches']} batches ({manifest['total_sims']} sims, data_length={manifest['data_length']}) -> {out_dir}")
 
